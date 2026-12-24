@@ -1,0 +1,48 @@
+[package]
+name = "revolve"
+version = "0.1.0"
+edition = "2024"
+description = "REVOLVE - a 2.5D cylindrical action-platformer on a purpose-built Rust engine"
+default-run = "revolve"
+
+[dependencies]
+# Windowing + GPU
+winit = { version = "0.30.13", features = ["serde"] }
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "wgsl", "dx12", "vulkan", "gles"] }
+pollster = "1.0.3"
+bytemuck = { version = "1.25.2", features = ["derive"] }
+glam = "0.34.4"
+# Data
+serde = { version = "1.0.230", features = ["derive"] }
+ron = "0.12.3"
+# Diagnostics
+log = "0.4.35"
+env_logger = "0.11.13"
+# Glyph rasterisation for the custom SDF UI renderer
+ab_glyph = "0.2.33"
+# Controller input
+gilrs = "0.11.2"
+# Audio device output (all sound is synthesised in src/engine/audio.rs)
+cpal = "0.18.2"
+# Screenshot capture for the headless verification mode
+png = "0.18"
+
+# Dependencies are optimised even in dev builds so the 120 Hz simulation and
+# mesh generation stay fast, while our own code keeps quick incremental builds.
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = "debuginfo"
+
+# Validates every WGSL module in `cargo test`, with readable errors.
+[dev-dependencies]
+naga = { version = "31.0.0", features = ["wgsl-in"] }

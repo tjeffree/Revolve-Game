@@ -1,0 +1,67 @@
+#![enable(implicit_some, unwrap_variant_newtypes)]
+// STRATUM III - horizontal dash; wide gaps, spiked sills, tall shafts.
+(
+    name: "The Belfry",
+    numeral: "III",
+    altitude: (1200.0, 2000.0),
+    unlocks: [Dash],
+    lore: [
+        "The bells were cast without tongues. They ring anyway, whenever something falls far enough.",
+        "Choirs once sang the hour from these ledges. The echo has not finished with their names.",
+        "Up here the mist rises like a congregation. Do not let it reach the hem of your cloak.",
+    ],
+    palette: (
+        stone_a: (0.140, 0.150, 0.175), stone_b: (0.080, 0.095, 0.125),
+        block_columns: 44.0, wetness: 0.60,
+        metal: (0.130, 0.130, 0.140), rust: 0.25,
+        accent: (1.00, 0.62, 0.22), accent2: (0.22, 0.80, 0.78),
+        fog: (0.030, 0.042, 0.066), fog_density: 0.040,
+        abyss: (0.10, 0.30, 0.44),
+        sky_top: (0.008, 0.014, 0.034), sky_low: (0.040, 0.056, 0.090), stars: 0.75, storm: 0.30,
+        key: (0.70, 0.82, 1.00), key_strength: 2.5,
+        ambient_up: (0.100, 0.130, 0.200), ambient_down: (0.036, 0.050, 0.070),
+    ),
+    decor: (ribs: 10, rib_metal: false, cornice_every: 11.0, window: Glass, window_density: 0.42, pipes: 0, brass: true),
+    profile: [(0.0, 16.0), (24.0, 12.0), (50.0, 8.5), (66.0, 8.5), (84.0, 15.0), (104.0, 19.0)],
+    rising: (delay: 13.0, speed: 0.70, max_lag: 25.0),
+    sections: [
+        // Gaps no jump will cross alone.
+        (top: 21.0, content: Authored(
+            platforms: [
+                (start: 0.20, end: 0.52, y: 3.2),
+                (start: 0.98, end: 1.28, y: 5.6),
+                (start: 1.76, end: 2.06, y: 8.6),
+                (start: 2.58, end: 2.86, y: 11.6),
+                (start: 3.10, end: 3.36, y: 15.2),
+                (start: 2.62, end: 2.88, y: 18.0),
+            ],
+            hazards: [(kind: Spikes, start: 1.76, end: 1.82, y: 8.6, h: 0.55)],
+            enemies: [(kind: Gargoyle, theta: 1.55, y: 9.8), (kind: Halberdier, theta: 3.23, y: 15.2)],
+            torches: [(0.36, 5.6), (1.13, 8.0), (1.91, 11.0), (2.72, 14.0)],
+        )),
+        (top: 50.0, shrine: 4.6, content: Procedural(
+            seed: 301,
+            gap: (2.6, 6.2), rise: (2.2, 3.8), width: (3.2, 5.4),
+            styles: [(Static, 3.2), (Slide, 2.0), (Crumble, 1.4), (Shaft, 1.1), (Gear, 1.0), (Lift, 1.0)],
+            turn: 0.22, tempo: (3.2, 4.6),
+            enemies: [(Halberdier, 2.0), (Gargoyle, 2.4), (Turret, 1.2)], enemy_every: 7.0,
+            hazards: [(Spikes, 0.24), (Arc, 0.14)],
+        )),
+        (top: 76.0, content: Procedural(
+            seed: 302,
+            gap: (2.8, 6.6), rise: (2.4, 4.0), width: (3.0, 5.0),
+            styles: [(Static, 2.8), (Slide, 2.0), (Crumble, 1.8), (Shaft, 1.4), (Gear, 1.2), (Lift, 1.2)],
+            turn: 0.20, tempo: (3.0, 4.2),
+            enemies: [(Halberdier, 1.8), (Gargoyle, 2.4), (Turret, 1.6)], enemy_every: 6.5,
+            hazards: [(Spikes, 0.26), (Arc, 0.20)],
+        )),
+        (top: 104.0, shrine: 4.6, content: Procedural(
+            seed: 303,
+            gap: (3.2, 7.0), rise: (2.6, 4.2), width: (2.9, 4.6),
+            styles: [(Static, 2.4), (Slide, 2.2), (Crumble, 2.0), (Shaft, 1.0), (Gear, 1.4), (Lift, 1.4)],
+            turn: 0.18, tempo: (2.8, 4.0),
+            enemies: [(Halberdier, 1.8), (Gargoyle, 2.2), (Turret, 2.0)], enemy_every: 6.0,
+            hazards: [(Spikes, 0.28), (Arc, 0.24)],
+        )),
+    ],
+)

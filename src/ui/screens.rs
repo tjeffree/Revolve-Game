@@ -1,0 +1,637 @@
+//! Title, strata select, pause, death and clear screens.
+
+use crate::config::Progress;
+use crate::engine::audio::Cue;
+use crate::engine::ui::{Align, FontId, Rect, Rgba, UiBatch};
+use crate::ui::{
+    AMBER, CYAN, DIM, GOLD, INK, IRON, MUTED, Menu, PALE_GOLD, PLATE_LOW, PLATE_TOP, PadHint, RED,
+    TEXT, UiInput, button, clock, heading, hints, metres, plate, rule,
+};
+
+/// What the player chose this frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Choice {
+    Continue,
+    NewClimb,
+    OpenStrata,
+    CloseStrata,
+    Start(usize),
+    Settings,
+    Resume,
+    Restart,
+    NextStratum,
+    Title,
+    Quit,
+}
+
+const MENU_HINTS: [(&str, PadHint, &str); 2] = [
+    ("W/S", PadHint::Stick, "Navigate"),
+    ("Enter", PadHint::Confirm, "Select"),
+];
+
+/// Vertical list of choices; returns the activated one.
+#[allow(clippy::too_many_arguments)]
+fn list(
+    ui: &mut UiBatch,
+    m: &mut Menu,
+    input: &UiInput,
+    dt: f32,
+    items: &[(&str, Choice, bool)],
+    (x, y): (f32, f32),
+    size: f32,
+    centred: bool,
+) -> Option<Choice> {
+    let enabled: Vec<bool> = items.iter().map(|i| i.2).collect();
+    m.begin(input, &enabled, dt);
+    let mut chosen = None;
+    for (i, (label, choice, on)) in items.iter().enumerate() {
+        let at = (x, y + i as f32 * size * 1.72);
+        if button(ui, m, input, i, at, size, centred, label, *on) {
+            chosen = Some(*choice);
+        }
+    }
+    chosen
+}
+
+/// The wordmark, with a turning gear for its O.
+pub fn wordmark(ui: &mut UiBatch, x: f32, y: f32, size: f32, time: f32, alpha: f32) {
+    let gap = size * 0.12;
+    let put = |ui: &mut UiBatch, x: f32, s: &str| {
+        let c = PALE_GOLD.alpha(alpha);
+        ui.text_shadow(FontId::Title, size, gap, x, y, Align::Left, c, s) + gap
+    };
+    let mut at = x;
+    at += put(ui, at, "REV");
+    let r = size * 0.37;
+    let cy = y - size * 0.35;
+    let cx = at + r * 1.02;
+    ui.gear(
+        cx + 4.0,
+        cy + 5.0,
+        r * 1.05,
+        14.0,
+        0.60,
+        time * 0.4,
+        INK.alpha(0.8 * alpha),
+    );
+    ui.gear(cx, cy, r * 1.05, 14.0, 0.60, time * 0.4, GOLD.alpha(alpha));
+    ui.ring(
+        cx,
+        cy,
+        r * 0.52,
+        size * 0.018,
+        0.0,
+        1.0,
+        PALE_GOLD.alpha(alpha),
+    );
+    let k = r * 0.30;
+    let pulse = 0.75 + 0.25 * (time * 2.0).sin();
+    ui.glow(
+        Rect::new(cx - r, cy - r, r * 2.0, r * 2.0),
+        AMBER.alpha(0.55 * pulse * alpha),
+    );
+    ui.diamond(
+        cx,
+        cy,
+        k * 0.7,
+        k * 1.2,
+        AMBER.alpha(alpha),
+        PALE_GOLD.alpha(alpha),
+        1.5,
+    );
+    at += r * 2.12 + gap;
+    put(ui, at, "LVE");
+}
+
+pub fn main_menu(
+    ui: &mut UiBatch,
+    m: &mut Menu,
+    input: &UiInput,
+    p: &Progress,
+    run_name: Option<&str>,
+    time: f32,
+    dt: f32,
+) -> Option<Choice> {
+    // A shadowed margin on the left keeps text legible over any palette.
+    for (w, a) in [(980.0, 0.45), (700.0, 0.40)] {
+        ui.glow(Rect::new(-w, -340.0, w * 2.0, 1760.0), INK.alpha(a * 1.6));
+    }
+    wordmark(ui, 128.0, 300.0, 138.0, time, 1.0);
+    let tag = "THE TOWER TURNS FOR THOSE WHO CLIMB";
+    ui.text(
+        FontId::Body,
+        25.0,
+        6.4,
+        136.0,
+        352.0,
+        Align::Left,
+        MUTED,
+        tag,
+    );
+    ui.line(136.0, 380.0, 700.0, 380.0, 1.5, GOLD.alpha(0.45));
+
+    let items = [
+        ("Continue", Choice::Continue, p.run.is_some()),
+        ("New Climb", Choice::NewClimb, true),
+        ("Strata Select", Choice::OpenStrata, true),
+        ("Settings", Choice::Settings, true),
+        ("Quit", Choice::Quit, true),
+    ];
+    let out = list(ui, m, input, dt, &items, (150.0, 488.0), 42.0, false);
+    if let Some(name) = run_name
+        && m.focus == 0
+    {
+        let s = format!("Resume at {name}");
+        ui.text(
+            FontId::Body,
+            25.0,
+            0.5,
+            150.0,
+            920.0,
+            Align::Left,
+            CYAN.alpha(0.85),
+            &s,
+        );
+    }
+    if p.ascended {
+        let s = "ASCENDED";
+        ui.text(FontId::Title, 24.0, 6.0, 136.0, 180.0, Align::Left, GOLD, s);
+    }
+    hints(ui, input, &MENU_HINTS);
+    out
+}
+
+/// `strata` is `(numeral, name, altitude band)`.
+pub fn strata_select(
+    ui: &mut UiBatch,
+    m: &mut Menu,
+    input: &UiInput,
+    p: &Progress,
+    strata: &[(String, String, (f32, f32))],
+    dt: f32,
+) -> Option<Choice> {
+    let n = strata.len();
+    let mut nav = *input;
+    // Cards run left to right.
+    nav.up = input.left || input.up;
+    nav.down = input.right || input.down;
+    let mut enabled: Vec<bool> = (0..n).map(|i| i <= p.unlocked).collect();
+    enabled.push(true);
+    m.begin(&nav, &enabled, dt);
+
+    ui.rect(Rect::new(0.0, 0.0, ui.width, 1080.0), INK.alpha(0.66));
+    let cx = ui.width * 0.5;
+    heading(ui, cx, 170.0, 54.0, "STRATA", 1.0);
+    rule(ui, cx, 206.0, 380.0, 1.0);
+
+    let mut out = None;
+    let (w, gap) = (268.0, 22.0);
+    let x0 = cx - (w * n as f32 + gap * (n as f32 - 1.0)) * 0.5;
+    for (i, (numeral, name, band)) in strata.iter().enumerate() {
+        let (h, e) = (m.heat(i), m.enter(i));
+        let open = enabled[i];
+        let r = Rect::new(
+            x0 + i as f32 * (w + gap),
+            290.0 - 14.0 * h + (1.0 - e) * 40.0,
+            w,
+            520.0,
+        );
+        if m.hit(input, i, &r, open) {
+            out = Some(Choice::Start(i));
+        }
+        let mid = r.x + w * 0.5;
+        if h > 0.02 {
+            ui.glow(
+                Rect::new(r.x - 70.0, r.y - 60.0, w + 140.0, r.h + 120.0),
+                AMBER.alpha(0.22 * h),
+            );
+        }
+        let edge = if open {
+            IRON.mix(GOLD, h)
+        } else {
+            DIM.alpha(0.7)
+        };
+        ui.panel(
+            r,
+            PLATE_TOP.alpha(0.96 * e),
+            PLATE_LOW.alpha(0.97 * e),
+            edge.alpha(e),
+            2.0 + h,
+            20.0,
+        );
+        let ink = if open { PALE_GOLD } else { DIM };
+        ui.ring(mid, r.y + 130.0, 78.0, 2.0, 0.0, 1.0, edge.alpha(0.8 * e));
+        let spin = m.age * (0.15 + 0.5 * h) + i as f32;
+        ui.gear(
+            mid,
+            r.y + 130.0,
+            74.0,
+            16.0,
+            0.82,
+            spin,
+            edge.alpha(0.45 * e),
+        );
+        ui.text(
+            FontId::Title,
+            60.0,
+            1.0,
+            mid,
+            r.y + 151.0,
+            Align::Center,
+            ink.alpha(e),
+            numeral,
+        );
+        for (k, line) in ui
+            .wrap(FontId::Title, 28.0, w - 40.0, name)
+            .iter()
+            .enumerate()
+        {
+            let y = r.y + 268.0 + k as f32 * 35.0;
+            ui.text(
+                FontId::Title,
+                28.0,
+                1.0,
+                mid,
+                y,
+                Align::Center,
+                ink.alpha(e),
+                line,
+            );
+        }
+        let alt = format!("{} - {}", metres(band.0), metres(band.1));
+        let c = if open { TEXT } else { DIM };
+        ui.text(
+            FontId::Body,
+            23.0,
+            0.5,
+            mid,
+            r.y + 366.0,
+            Align::Center,
+            c.alpha(e),
+            &alt,
+        );
+        ui.line(
+            r.x + 40.0,
+            r.y + 394.0,
+            r.x + w - 40.0,
+            r.y + 394.0,
+            1.2,
+            edge.alpha(0.6 * e),
+        );
+        let best = p.best_times.get(i).copied().flatten();
+        let (label, value, vc) = match (open, best) {
+            (false, _) => ("SEALED", "Clear the stratum below".to_string(), DIM),
+            (true, Some(t)) => ("BEST CLIMB", clock(t), CYAN),
+            (true, None) => ("BEST CLIMB", "--:--".to_string(), MUTED),
+        };
+        ui.text(
+            FontId::Body,
+            19.0,
+            3.0,
+            mid,
+            r.y + 428.0,
+            Align::Center,
+            MUTED.alpha(e),
+            label,
+        );
+        let size = if open { 32.0 } else { 20.0 };
+        ui.text(
+            FontId::Body,
+            size,
+            0.5,
+            mid,
+            r.y + 466.0,
+            Align::Center,
+            vc.alpha(e),
+            &value,
+        );
+    }
+    if button(ui, m, input, n, (cx, 920.0), 34.0, true, "Back", true) || input.back {
+        m.sounds.push(Cue::UiBack);
+        out = Some(Choice::CloseStrata);
+    }
+    hints(
+        ui,
+        input,
+        &[
+            ("A/D", PadHint::Stick, "Choose"),
+            ("Enter", PadHint::Confirm, "Climb"),
+            ("Esc", PadHint::Back, "Back"),
+        ],
+    );
+    out
+}
+
+pub fn pause(
+    ui: &mut UiBatch,
+    m: &mut Menu,
+    input: &UiInput,
+    stratum: &str,
+    dt: f32,
+) -> Option<Choice> {
+    let e = m.enter(0);
+    ui.rect(Rect::new(0.0, 0.0, ui.width, 1080.0), INK.alpha(0.62 * e));
+    let cx = ui.width * 0.5;
+    plate(ui, Rect::new(cx - 330.0, 190.0, 660.0, 700.0), e);
+    heading(ui, cx, 290.0, 58.0, "PAUSED", e);
+    let name = stratum.to_uppercase();
+    ui.text(
+        FontId::Body,
+        24.0,
+        5.0,
+        cx,
+        332.0,
+        Align::Center,
+        MUTED.alpha(e),
+        &name,
+    );
+    rule(ui, cx, 362.0, 230.0, e);
+    let items = [
+        ("Resume", Choice::Resume, true),
+        ("Restart Stratum", Choice::Restart, true),
+        ("Settings", Choice::Settings, true),
+        ("Return to Title", Choice::Title, true),
+        ("Quit", Choice::Quit, true),
+    ];
+    let out = list(ui, m, input, dt, &items, (cx, 466.0), 38.0, true);
+    if input.back && m.age > 0.12 {
+        m.sounds.push(Cue::UiBack);
+        return Some(Choice::Resume);
+    }
+    hints(ui, input, &MENU_HINTS);
+    out
+}
+
+/// Numbers shown when a climb ends.
+#[derive(Debug, Clone, Default)]
+pub struct Summary {
+    pub stratum: String,
+    pub time: f32,
+    pub altitude: f32,
+    pub slain: u32,
+    pub relics: Vec<String>,
+    pub new_best: bool,
+    pub last_stratum: bool,
+}
+
+fn stats(ui: &mut UiBatch, cx: f32, y: f32, s: &Summary, e: f32) {
+    let rows = [
+        ("Climb Time", clock(s.time)),
+        ("Altitude Reached", metres(s.altitude)),
+        ("Automatons Slain", s.slain.to_string()),
+    ];
+    for (i, (k, v)) in rows.iter().enumerate() {
+        let y = y + i as f32 * 46.0;
+        ui.text(
+            FontId::Body,
+            28.0,
+            1.0,
+            cx - 290.0,
+            y,
+            Align::Left,
+            MUTED.alpha(e),
+            k,
+        );
+        ui.text(
+            FontId::Body,
+            32.0,
+            0.5,
+            cx + 290.0,
+            y,
+            Align::Right,
+            PALE_GOLD.alpha(e),
+            v,
+        );
+        let ly = y + 13.0;
+        ui.line(cx - 290.0, ly, cx + 290.0, ly, 1.0, IRON.alpha(0.35 * e));
+    }
+    if s.new_best {
+        let c = CYAN.alpha(e);
+        ui.text(
+            FontId::Body,
+            21.0,
+            3.0,
+            cx + 60.0,
+            y,
+            Align::Center,
+            c,
+            "NEW BEST",
+        );
+    }
+    let relics = if s.relics.is_empty() {
+        "No relics carried".to_string()
+    } else {
+        s.relics.join("   ")
+    };
+    for (i, line) in ui
+        .wrap(FontId::Body, 24.0, 600.0, &relics)
+        .iter()
+        .enumerate()
+    {
+        let y = y + 148.0 + i as f32 * 30.0;
+        ui.text(
+            FontId::Body,
+            24.0,
+            0.5,
+            cx,
+            y,
+            Align::Center,
+            TEXT.alpha(0.85 * e),
+            line,
+        );
+    }
+}
+
+pub fn death(
+    ui: &mut UiBatch,
+    m: &mut Menu,
+    input: &UiInput,
+    s: &Summary,
+    dt: f32,
+) -> Option<Choice> {
+    let e = m.enter(0);
+    let cx = ui.width * 0.5;
+    ui.gradient(
+        Rect::new(0.0, 0.0, ui.width, 1080.0),
+        INK.alpha(0.72 * e),
+        Rgba::hex(0x1a0504).alpha(0.86 * e),
+    );
+    plate(ui, Rect::new(cx - 400.0, 150.0, 800.0, 770.0), e);
+    let c = RED.mix(PALE_GOLD, 0.25).alpha(e);
+    ui.text_shadow(
+        FontId::Title,
+        62.0,
+        8.0,
+        cx,
+        258.0,
+        Align::Center,
+        c,
+        "HULL BREACHED",
+    );
+    let line = format!("{} keeps what it catches.", s.stratum);
+    ui.text(
+        FontId::Body,
+        26.0,
+        0.8,
+        cx,
+        304.0,
+        Align::Center,
+        MUTED.alpha(e),
+        &line,
+    );
+    rule(ui, cx, 340.0, 300.0, e);
+    stats(ui, cx, 404.0, s, e);
+    let items = [
+        ("Climb Again", Choice::Restart, true),
+        ("Return to Title", Choice::Title, true),
+    ];
+    let out = list(ui, m, input, dt, &items, (cx, 740.0), 40.0, true);
+    hints(ui, input, &MENU_HINTS);
+    out
+}
+
+pub fn clear(
+    ui: &mut UiBatch,
+    m: &mut Menu,
+    input: &UiInput,
+    s: &Summary,
+    dt: f32,
+) -> Option<Choice> {
+    let e = m.enter(0);
+    let cx = ui.width * 0.5;
+    ui.rect(Rect::new(0.0, 0.0, ui.width, 1080.0), INK.alpha(0.66 * e));
+    plate(ui, Rect::new(cx - 400.0, 150.0, 800.0, 770.0), e);
+    let (title, line) = if s.last_stratum {
+        (
+            "ASCENSION",
+            "The crown is lighter than it looked from below.".to_string(),
+        )
+    } else {
+        (
+            "STRATUM CLEARED",
+            format!("{} falls silent beneath you.", s.stratum),
+        )
+    };
+    heading(ui, cx, 258.0, 58.0, title, e);
+    ui.text(
+        FontId::Body,
+        26.0,
+        0.8,
+        cx,
+        304.0,
+        Align::Center,
+        MUTED.alpha(e),
+        &line,
+    );
+    rule(ui, cx, 340.0, 300.0, e);
+    stats(ui, cx, 404.0, s, e);
+    let first = if s.last_stratum {
+        ("Begin Again", Choice::NewClimb, true)
+    } else {
+        ("Ascend", Choice::NextStratum, true)
+    };
+    let items = [first, ("Return to Title", Choice::Title, true)];
+    let out = list(ui, m, input, dt, &items, (cx, 740.0), 40.0, true);
+    hints(ui, input, &MENU_HINTS);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::RunSave;
+
+    fn confirm() -> UiInput {
+        UiInput {
+            confirm: true,
+            mouse: (-9.0, -9.0),
+            ..Default::default()
+        }
+    }
+
+    fn drive(p: &Progress, downs: usize) -> Option<Choice> {
+        let (mut ui, mut m) = (UiBatch::default(), Menu::default());
+        ui.begin(1920, 1080);
+        main_menu(&mut ui, &mut m, &UiInput::default(), p, None, 0.0, 0.3);
+        for _ in 0..downs {
+            let down = UiInput {
+                down: true,
+                ..Default::default()
+            };
+            main_menu(&mut ui, &mut m, &down, p, None, 0.0, 0.3);
+        }
+        main_menu(&mut ui, &mut m, &confirm(), p, None, 0.0, 0.3)
+    }
+
+    #[test]
+    fn title_menu_offers_every_choice() {
+        let mut p = Progress::default();
+        assert_eq!(drive(&p, 0), Some(Choice::NewClimb), "no run to continue");
+        p.run = Some(RunSave::fresh(2, 1));
+        let all = [
+            Choice::Continue,
+            Choice::NewClimb,
+            Choice::OpenStrata,
+            Choice::Settings,
+            Choice::Quit,
+        ];
+        for (i, want) in all.into_iter().enumerate() {
+            // With a run saved, focus starts on Continue.
+            assert_eq!(drive(&p, i), Some(want));
+        }
+    }
+
+    #[test]
+    fn sealed_strata_cannot_be_started() {
+        let strata: Vec<_> = (0..6)
+            .map(|i| (i.to_string(), "Name".to_string(), (0.0, 1.0)))
+            .collect();
+        let p = Progress {
+            unlocked: 1,
+            ..Default::default()
+        };
+        let (mut ui, mut m) = (UiBatch::default(), Menu::default());
+        ui.begin(1920, 1080);
+        let mut seen = Vec::new();
+        for _ in 0..8 {
+            strata_select(&mut ui, &mut m, &UiInput::default(), &p, &strata, 0.3);
+            seen.push(strata_select(&mut ui, &mut m, &confirm(), &p, &strata, 0.3));
+            let right = UiInput {
+                right: true,
+                ..Default::default()
+            };
+            strata_select(&mut ui, &mut m, &right, &p, &strata, 0.3);
+        }
+        assert!(seen.contains(&Some(Choice::Start(0))));
+        assert!(seen.contains(&Some(Choice::Start(1))));
+        assert!(seen.contains(&Some(Choice::CloseStrata)));
+        assert!(
+            !seen
+                .iter()
+                .any(|c| matches!(c, Some(Choice::Start(i)) if *i > 1))
+        );
+        // Clicking a sealed card does nothing either.
+        let click = UiInput {
+            clicked: true,
+            mouse_moved: true,
+            mouse: (1600.0, 500.0),
+            ..Default::default()
+        };
+        assert_eq!(
+            strata_select(&mut ui, &mut m, &click, &p, &strata, 0.3),
+            None
+        );
+    }
+
+    #[test]
+    fn escape_resumes_from_pause() {
+        let (mut ui, mut m) = (UiBatch::default(), Menu::default());
+        ui.begin(1920, 1080);
+        pause(&mut ui, &mut m, &UiInput::default(), "X", 0.3);
+        let esc = UiInput {
+            back: true,
+            ..Default::default()
+        };
+        assert_eq!(pause(&mut ui, &mut m, &esc, "X", 0.3), Some(Choice::Resume));
+    }
+}

@@ -1,0 +1,914 @@
+//! Presentation of a [`World`]: camera, animation, particles and screen
+//! effects. Runs once per rendered frame and only ever reads game state.
+
+use crate::engine::camera::{CameraTarget, OrbitCamera};
+use crate::engine::frame::{Actor, FrameData, PostParams, RibbonKind, Sprite, SpriteKind};
+use crate::engine::particles::{Particle, Particles};
+use crate::engine::pixel::Canvas;
+use crate::game::enemies::{Mood, TURRET_BEAM};
+use crate::game::hero::{self, HERO_GLOW, HeroPose};
+use crate::game::physics::PLAY_OFFSET;
+use crate::game::player::{MoveEvent, Player, RUN_SPEED};
+use crate::game::stage::EnemyKind;
+use crate::game::stage::Stage;
+use crate::game::stage_view::{StageView, world_at};
+use crate::game::world::{Event, EventKind, World};
+use crate::game::{foes, stage_view::frame_at};
+#[cfg(test)]
+use crate::math::cylindrical::delta_theta;
+use crate::math::cylindrical::{CylPos, lerp_theta, radial, tangent};
+use crate::math::rng::Rng;
+use crate::math::{damp, lerp};
+use glam::{Vec3, Vec4};
+use std::sync::Arc;
+
+const GHOST_LIFE: f32 = 0.26;
+
+struct Ghost {
+    canvas: Arc<Canvas>,
+    pos: Vec3,
+    life: f32,
+}
+
+/// Verlet strip hanging from the hunter's shoulders, simulated in the world
+/// and painted into the sprite.
+struct Cape {
+    pts: Vec<(Vec3, Vec3)>,
+}
+
+const CAPE_NODES: usize = 9;
+const CAPE_LINK: f32 = 0.150;
+
+impl Cape {
+    fn reset(&mut self, at: Vec3) {
+        self.pts = (0..CAPE_NODES)
+            .map(|i| {
+                let p = at - Vec3::Y * CAPE_LINK * i as f32;
+                (p, p)
+            })
+            .collect();
+    }
+
+    fn update(&mut self, root: Vec3, wind: Vec3, time: f32, dt: f32) {
+        if self.pts.len() != CAPE_NODES || self.pts[0].0.distance(root) > 4.0 {
+            self.reset(root);
+        }
+        let dt = dt.clamp(1e-4, 1.0 / 30.0);
+        for (i, (p, prev)) in self.pts.iter_mut().enumerate().skip(1) {
+            let flutter = (time * 11.0 - i as f32 * 0.9).sin() * 5.0;
+            let v = (*p - *prev) * (1.0 - 3.2 * dt);
+            *prev = *p;
+            *p += v + (Vec3::Y * -17.0 + wind + Vec3::Y * flutter * 0.4) * dt * dt;
+        }
+        self.pts[0] = (root, root);
+        for _ in 0..6 {
+            for i in 1..CAPE_NODES {
+                let d = self.pts[i].0 - self.pts[i - 1].0;
+                let fix = d * (1.0 - CAPE_LINK / d.length().max(1e-4));
+                if i == 1 {
+                    self.pts[1].0 -= fix;
+                } else {
+                    self.pts[i].0 -= fix * 0.5;
+                    self.pts[i - 1].0 += fix * 0.5;
+                }
+            }
+        }
+    }
+}
+
+pub struct Scene {
+    pub camera: OrbitCamera,
+    pub particles: Particles,
+    view: StageView,
+    cape: Cape,
+    ghosts: Vec<Ghost>,
+    ghost_timer: f32,
+    hero: Arc<Canvas>,
+    /// Smoothed cloth drag: behind, and upward while falling.
+    sway: (f32, f32),
+    pub time: f32,
+    damage: f32,
+    aberration: f32,
+    lightning: f32,
+    next_bolt: f32,
+    ember_debt: f32,
+}
+
+/// Smoothly interpolated player position for this frame.
+fn player_pose(p: &Player, alpha: f32) -> CylPos {
+    let prev = CylPos::new(p.prev.0, p.prev.1, PLAY_OFFSET);
+    prev.lerp(&CylPos::new(p.body.theta, p.body.y, PLAY_OFFSET), alpha)
+}
+
+impl Scene {
+    pub fn new(view: StageView, stage: &Stage, theta: f32, y: f32) -> Self {
+        Self {
+            camera: OrbitCamera::new(theta, y, stage.profile.radius_at(y)),
+            particles: Particles::default(),
+            view,
+            cape: Cape { pts: Vec::new() },
+            ghosts: Vec::new(),
+            ghost_timer: 0.0,
+            hero: Arc::new(Canvas::new(1, 1, 0, 0)),
+            sway: (0.0, 0.0),
+            time: 0.0,
+            damage: 0.0,
+            aberration: 0.0,
+            lightning: 0.0,
+            next_bolt: 4.0,
+            ember_debt: 0.0,
+        }
+    }
+
+    /// Advance everything cosmetic by one rendered frame.
+    pub fn update(&mut self, w: &World, events: &[Event], alpha: f32, dt: f32) {
+        self.time += dt;
+        self.ambient(&w.stage, w.rising_y, dt);
+        for e in events {
+            self.react(w, e);
+        }
+        self.particles.update(dt);
+        self.damage = damp(self.damage, 0.0, 3.0, dt);
+        self.aberration = damp(self.aberration, 0.0, 7.0, dt);
+
+        let p = &w.player;
+        let CylPos { theta, y, .. } = player_pose(p, alpha);
+        self.camera.follow(
+            &CameraTarget {
+                theta,
+                y,
+                vx: p.body.vx,
+                vy: p.body.vy,
+                grounded: p.ground.is_some(),
+                radius: w.stage.profile.radius_at(y),
+            },
+            dt,
+        );
+        self.pose_hero(w, theta, y, dt);
+    }
+
+    /// Slow orbit for the title screen: no player, just the tower.
+    pub fn update_orbit(&mut self, stage: &Stage, dt: f32) {
+        self.time += dt;
+        let y = 20.0 + (self.time * 0.055).sin() * 9.0;
+        self.camera.zoom = 25.0;
+        self.camera.pitch = 1.0;
+        let theta = self.camera.theta + dt * 0.07;
+        let target = CameraTarget {
+            theta,
+            y,
+            vx: 0.0,
+            vy: 0.0,
+            grounded: true,
+            radius: stage.profile.radius_at(y),
+        };
+        self.camera.follow(&target, dt);
+        self.camera.theta = theta;
+        self.ambient(stage, -4.0, dt);
+        self.particles.update(dt);
+    }
+
+    fn pose_hero(&mut self, w: &World, theta: f32, y: f32, dt: f32) {
+        let p = &w.player;
+        let grounded = p.ground.is_some();
+        let f = p.facing;
+        self.sway.0 = damp(self.sway.0, p.body.vx * f, 11.0, dt);
+        self.sway.1 = damp(
+            self.sway.1,
+            if grounded { 0.0 } else { -p.body.vy },
+            9.0,
+            dt,
+        );
+        let pose = HeroPose {
+            run_phase: p.run_phase,
+            speed: if grounded {
+                (p.body.vx.abs() / RUN_SPEED).min(1.0)
+            } else {
+                0.0
+            },
+            airborne: !grounded,
+            vy: p.body.vy,
+            sliding: p.sliding,
+            dashing: p.is_dashing(),
+            swinging: p.swing.is_some(),
+            slamming: p.is_slamming(),
+            hurt: p.stun > 0.0,
+            squash: p.squash,
+            time: self.time,
+            blade: w.loadout.blade.stats().look,
+            attack: w.fight.swing.map(|s| {
+                let reach = w.loadout.blade.stats().reach / hero::PIXEL + 5.0;
+                (s.progress(), s.pose(), reach.min(62.0))
+            }),
+            recoil: w.fight.recoil,
+            sway: self.sway,
+        };
+
+        // The cape is simulated in world space so it trails real motion, then
+        // projected onto the sprite's own pixel grid.
+        let feet = world_at(&w.stage.profile, theta, y, PLAY_OFFSET);
+        let side = tangent(theta) * f;
+        let root = hero::cape_root(&pose);
+        let shoulder = feet + (side * root.0 + Vec3::Y * root.1) * hero::PIXEL;
+        let wind = tangent(theta) * (-p.body.vx * 0.9 + (self.time * 0.7).sin() * 2.0) - side * 2.2;
+        self.cape.update(shoulder, wind, self.time, dt);
+        let cape: Vec<_> = self
+            .cape
+            .pts
+            .iter()
+            .map(|(q, _)| {
+                let d = (*q - feet) / hero::PIXEL;
+                (d.dot(side), d.y)
+            })
+            .collect();
+        let ((cw, ch), (ox, oy)) = (hero::CANVAS, hero::ORIGIN);
+        let mut canvas = Canvas::new(cw, ch, ox, oy);
+        canvas.clear(f < 0.0);
+        hero::draw(&mut canvas, &pose, &cape);
+        self.hero = Arc::new(canvas);
+
+        // Afterimages.
+        self.ghosts.retain_mut(|g| {
+            g.life -= dt;
+            g.life > 0.0
+        });
+        self.ghost_timer -= dt;
+        if p.is_dashing() && self.ghost_timer <= 0.0 {
+            self.ghost_timer = 0.030;
+            self.ghosts.push(Ghost {
+                canvas: self.hero.clone(),
+                pos: feet,
+                life: GHOST_LIFE,
+            });
+        }
+    }
+
+    /// Embers, ash and weather.
+    fn ambient(&mut self, stage: &Stage, rising_y: f32, dt: f32) {
+        let cam = &self.camera;
+        let (theta, y) = (cam.theta, cam.y);
+        self.ember_debt += dt * 34.0;
+        while self.ember_debt >= 1.0 {
+            self.ember_debt -= 1.0;
+            let r = &mut self.particles.rng;
+            let (dt, dy, off) = (r.range(-0.9, 0.9), r.range(-10.0, 8.0), r.range(0.4, 9.0));
+            let pos = world_at(&stage.profile, theta + dt, y + dy, off);
+            let ash = r.chance(0.45);
+            let drift = Vec3::new(r.range(-0.5, 0.5), 0.0, r.range(-0.5, 0.5));
+            let life = r.range(2.0, 4.0);
+            let size = r.range(0.016, 0.040);
+            self.particles.push(if ash {
+                Particle {
+                    kind: SpriteKind::Smoke,
+                    pos,
+                    vel: drift - Vec3::Y * 0.6,
+                    life,
+                    size: size * 1.4,
+                    color: Vec3::splat(0.13),
+                    opacity: 0.55,
+                    ..Default::default()
+                }
+            } else {
+                Particle {
+                    pos,
+                    vel: drift + Vec3::Y * 1.1,
+                    life,
+                    size,
+                    color: stage.palette.accent * 2.4,
+                    ..Default::default()
+                }
+            });
+        }
+        // Spits from the rising hazard when it is close enough to matter.
+        if rising_y > y - 14.0 && self.particles.rng.chance((dt * 26.0).min(1.0)) {
+            let r = &mut self.particles.rng;
+            let (th, off) = (theta + r.range(-0.8, 0.8), r.range(0.2, 6.0));
+            let vel = Vec3::Y * r.range(3.0, 8.0);
+            let size = r.range(0.05, 0.14);
+            let pos = world_at(&stage.profile, th, rising_y, off);
+            self.particles.push(Particle {
+                pos,
+                vel,
+                life: 1.2,
+                size,
+                color: stage.palette.abyss * 3.0,
+                gravity: 9.0,
+                ..Default::default()
+            });
+        }
+        // Lightning: a double flicker at irregular intervals.
+        if stage.palette.storm > 0.4 {
+            self.next_bolt -= dt;
+            if self.next_bolt <= 0.0 {
+                self.lightning = 1.0;
+                let gap = 11.0 - 7.0 * stage.palette.storm;
+                self.next_bolt = if self.particles.rng.chance(0.4) {
+                    0.13
+                } else {
+                    self.particles.rng.range(gap * 0.6, gap * 1.7)
+                };
+            }
+        }
+        self.lightning = damp(self.lightning, 0.0, 7.0, dt);
+    }
+
+    fn react(&mut self, w: &World, e: &Event) {
+        let stage = &w.stage;
+        let at = |dy: f32| world_at(&stage.profile, e.theta, e.y + dy, PLAY_OFFSET + 0.2);
+        let feet = -w.player.body.height * 0.5;
+        let side = tangent(e.theta);
+        let grey = Vec3::new(0.20, 0.19, 0.19);
+        let fx = &mut self.particles;
+        match e.kind {
+            EventKind::Move(m) => match m {
+                MoveEvent::Jump => fx.dust(at(feet), side * 1.4, 5, grey),
+                MoveEvent::DoubleJump => {
+                    fx.ring(at(feet), 0.30, 4.2, HERO_GLOW * 1.6, 0.26);
+                    fx.sparks(at(feet), -Vec3::Y, 10, 5.0, HERO_GLOW);
+                }
+                MoveEvent::WallJump(away) => {
+                    let wall = at(0.0) - side * away * 0.4;
+                    fx.dust(wall, Vec3::Y * 1.2, 5, grey);
+                    fx.sparks(wall, side * away, 7, 5.0, stage.palette.accent);
+                }
+                MoveEvent::Land(speed) => {
+                    let n = (speed * 0.5) as u32;
+                    fx.dust(at(feet), side * (1.0 + speed * 0.09), n.min(12), grey);
+                    if speed > 18.0 {
+                        self.camera.add_shake(0.10);
+                    }
+                }
+                MoveEvent::Dash => {
+                    fx.ring(at(0.0), 0.35, 5.5, HERO_GLOW * 1.3, 0.22);
+                    let back = side * -w.player.facing;
+                    fx.sparks(at(0.0), back, 14, 7.0, HERO_GLOW);
+                    self.aberration = 0.09;
+                }
+                MoveEvent::GrappleAttach => {
+                    if let Some(s) = w.player.swing {
+                        let a = stage.course.anchors[s.anchor];
+                        let pos = world_at(&stage.profile, a.theta, a.y, PLAY_OFFSET);
+                        fx.sparks(pos, Vec3::Y * -0.4, 16, 6.0, stage.palette.accent2);
+                        fx.flash(pos, 0.8, stage.palette.accent2 * 2.0, 0.18);
+                    }
+                }
+                MoveEvent::GrappleRelease => fx.ring(at(0.0), 0.3, 3.5, HERO_GLOW, 0.2),
+                MoveEvent::SlamStart => fx.flash(at(0.0), 0.7, HERO_GLOW * 1.6, 0.16),
+                MoveEvent::SlamLand => {
+                    fx.dust(at(feet), side * 5.0, 22, grey);
+                    fx.sparks(at(feet), Vec3::Y * 0.7, 26, 9.0, stage.palette.accent);
+                    fx.ring(at(feet), 0.4, 13.0, stage.palette.accent * 1.8, 0.28);
+                    self.camera.add_shake(0.42);
+                    self.aberration = 0.10;
+                }
+                MoveEvent::Footstep => fx.dust(at(feet), side * 0.4, 1, grey),
+            },
+            EventKind::Crack => {
+                fx.dust(at(feet - 0.4), side * 1.6, 6, grey);
+                fx.sparks(at(feet), -Vec3::Y, 5, 2.5, stage.palette.accent);
+            }
+            EventKind::Collapse => {
+                for k in [-1.0, 0.0, 1.0] {
+                    let p = at(-0.3) + side * k * 1.2;
+                    fx.dust(p, side * 1.4, 9, grey);
+                    fx.sparks(p, -Vec3::Y, 6, 4.0, stage.palette.accent);
+                }
+            }
+            EventKind::PlayerHurt => {
+                fx.sparks(at(0.0), Vec3::Y * 0.4, 30, 9.0, Vec3::new(1.0, 0.55, 0.25));
+                fx.flash(at(0.0), 1.1, Vec3::new(1.6, 0.5, 0.3), 0.16);
+                self.damage = 0.62;
+                self.aberration = 0.26;
+                self.camera.add_shake(0.34);
+            }
+            EventKind::Swallowed => {
+                fx.sparks(at(0.0), Vec3::Y, 40, 11.0, stage.palette.abyss);
+                fx.flash(at(0.0), 2.2, stage.palette.abyss * 2.4, 0.4);
+            }
+            EventKind::PlayerDied => {
+                fx.sparks(at(0.0), Vec3::Y * 0.3, 70, 12.0, HERO_GLOW);
+                fx.dust(at(0.0), side * 2.5, 26, grey);
+                fx.ring(at(0.0), 0.5, 11.0, HERO_GLOW * 1.5, 0.5);
+                self.camera.add_shake(0.6);
+            }
+            EventKind::Swing(_) | EventKind::Lunge | EventKind::Shoot => {}
+            EventKind::Hit(d) => {
+                let away = side * w.arc_to(e.theta).signum();
+                let n = (8.0 + d * 5.0) as u32;
+                fx.sparks(
+                    at(0.0),
+                    away * 0.8 + Vec3::Y * 0.2,
+                    n.min(34),
+                    9.0,
+                    Vec3::new(1.0, 0.66, 0.30),
+                );
+                fx.flash(at(0.0), 0.55, Vec3::new(1.5, 1.2, 0.8), 0.10);
+                self.camera.add_shake((0.05 + d * 0.030).min(0.24));
+            }
+            EventKind::Kill(kind) => {
+                fx.sparks(at(0.0), Vec3::Y * 0.5, 46, 12.0, Vec3::new(1.0, 0.55, 0.22));
+                fx.flash(at(0.0), 1.4, stage.palette.accent * 2.4, 0.22);
+                fx.ring(at(0.0), 0.4, 8.0, stage.palette.accent * 1.4, 0.30);
+                let dark = if kind == EnemyKind::Turret {
+                    0.17
+                } else {
+                    0.08
+                };
+                fx.dust(at(-0.2), side * 1.6, 14, Vec3::splat(dark));
+                self.camera.add_shake(0.26);
+                self.aberration = self.aberration.max(0.07);
+            }
+            EventKind::EnemyShoot => fx.flash(at(0.0), 0.8, Vec3::new(2.0, 0.7, 0.3), 0.14),
+            EventKind::Telegraph(_) => {
+                fx.ring(at(0.0), 0.95, -2.2, Vec3::new(1.5, 0.75, 0.25), 0.34);
+            }
+            EventKind::Beam => {
+                fx.flash(at(0.0), 1.1, Vec3::new(2.2, 0.9, 0.4), 0.2);
+                self.camera.add_shake(0.10);
+            }
+            EventKind::Parry => {
+                fx.ring(at(0.0), 0.3, 9.0, Vec3::new(1.8, 1.6, 1.1), 0.26);
+                fx.flash(at(0.0), 1.2, Vec3::new(2.4, 2.2, 1.6), 0.13);
+                fx.sparks(
+                    at(0.0),
+                    side * w.player.facing,
+                    22,
+                    11.0,
+                    Vec3::new(1.0, 0.92, 0.7),
+                );
+                self.camera.add_shake(0.16);
+            }
+            EventKind::Blocked => {
+                let back = side * w.arc_to(e.theta).signum() * -1.0;
+                fx.sparks(at(0.0), back, 12, 7.0, Vec3::new(0.8, 0.85, 1.0));
+            }
+            EventKind::Fizzle => fx.sparks(at(0.0), Vec3::Y * 0.3, 5, 3.0, stage.palette.accent),
+            EventKind::Shockwave(half) => {
+                for i in -7..=7i32 {
+                    let th = e.theta + half * i as f32 / 7.0;
+                    let p = world_at(&stage.profile, th, e.y + 0.1, PLAY_OFFSET);
+                    fx.dust(p, Vec3::Y * 1.5, 2, grey);
+                    fx.sparks(p, Vec3::Y, 3, 8.0, stage.palette.accent);
+                }
+                self.camera.add_shake(0.5);
+            }
+            EventKind::Healed => {
+                fx.ring(at(0.0), 0.9, -2.0, Vec3::new(1.6, 0.3, 0.25), 0.4);
+                fx.sparks(at(0.0), Vec3::Y, 16, 4.0, Vec3::new(1.0, 0.30, 0.25));
+            }
+            EventKind::ShrineTaken => {
+                fx.ring(at(0.0), 0.5, 8.0, stage.palette.accent2 * 2.0, 0.6);
+                fx.sparks(at(0.0), Vec3::Y, 46, 7.0, stage.palette.accent2);
+                fx.flash(at(0.0), 2.0, stage.palette.accent2 * 2.0, 0.35);
+            }
+            EventKind::GateOpened => {
+                fx.ring(at(0.6), 0.6, 9.0, stage.palette.accent2 * 2.0, 0.7);
+                fx.sparks(at(0.6), Vec3::Y, 50, 8.0, stage.palette.accent2);
+            }
+        }
+    }
+
+    fn begin(&self, stage: &Stage, aspect: f32, abyss_y: f32) -> FrameData {
+        let c = &self.camera;
+        FrameData {
+            time: self.time,
+            view_proj: c.view_proj(aspect),
+            cam_pos: c.eye(),
+            cam_theta: c.theta,
+            cam_y: c.y,
+            cam_axis_dist: c.axis_distance(),
+            tower_radius: c.radius,
+            palette: stage.palette,
+            abyss_y,
+            post: PostParams {
+                aberration: self.aberration,
+                damage: self.damage,
+                lightning: self.lightning,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// The tower alone, for menus.
+    pub fn draw_orbit(&self, stage: &Stage, aspect: f32) -> FrameData {
+        let mut f = self.begin(stage, aspect, -4.0);
+        self.view.draw(stage, -4.0, 1.0, self.time, &mut f);
+        self.particles.draw(&mut f);
+        f
+    }
+
+    pub fn draw(&self, w: &World, alpha: f32, aspect: f32) -> FrameData {
+        let stage = &w.stage;
+        let mut f = self.begin(stage, aspect, w.rising_y);
+        self.view.draw(stage, w.rising_y, alpha, self.time, &mut f);
+
+        self.draw_shrines(w, &mut f);
+        self.draw_enemies(w, alpha, &mut f);
+        self.draw_shots(w, alpha, &mut f);
+
+        let p = &w.player;
+        let CylPos { theta, y, .. } = player_pose(p, alpha);
+        let centre = world_at(&stage.profile, theta, y + 0.95, PLAY_OFFSET);
+        // Invulnerability after a hit reads as a fast blink.
+        let blink = p.iframes > 0.0
+            && !p.is_dashing()
+            && p.since_dash > 0.1
+            && (self.time * 22.0).fract() < 0.4;
+        let dead = w.hull <= 0;
+        if !dead {
+            if !blink {
+                f.actors.push(Actor {
+                    canvas: self.hero.clone(),
+                    pos: world_at(&stage.profile, theta, y, PLAY_OFFSET),
+                    pixel: hero::PIXEL,
+                    flash: if p.stun > 0.0 { 0.75 } else { 0.0 },
+                    ghost: None,
+                });
+            }
+            f.player = centre.extend(1.0);
+            // The relic throws a little cold light on the wall.
+            f.light(
+                centre + radial(theta) * 1.1 + Vec3::Y * 0.3,
+                4.5,
+                HERO_GLOW * 0.30,
+            );
+        }
+        for g in &self.ghosts {
+            let k = g.life / GHOST_LIFE;
+            f.actors.push(Actor {
+                canvas: g.canvas.clone(),
+                pos: g.pos,
+                pixel: hero::PIXEL,
+                flash: 0.0,
+                ghost: Some((HERO_GLOW * 0.9).extend(k * k)),
+            });
+        }
+        if let Some(s) = p.swing {
+            let a = stage.course.anchors[s.anchor];
+            let end = world_at(&stage.profile, a.theta, a.y, PLAY_OFFSET);
+            let hand = centre + Vec3::Y * 0.75;
+            f.beam(
+                RibbonKind::Chain,
+                hand,
+                end,
+                0.055,
+                Vec4::new(0.42, 0.36, 0.26, 1.0),
+            );
+        } else if let Some(i) = self.grapple_hint(w) {
+            let a = stage.course.anchors[i];
+            let pos = world_at(&stage.profile, a.theta, a.y, PLAY_OFFSET + 0.3);
+            let pulse = 0.85 + 0.15 * (self.time * 8.0).sin();
+            f.sprites.push(Sprite::new(
+                SpriteKind::Ring,
+                pos,
+                0.95 * pulse,
+                (stage.palette.accent2 * 1.4).extend(0.0),
+            ));
+        }
+        self.particles.draw(&mut f);
+        f
+    }
+
+    fn draw_enemies(&self, w: &World, alpha: f32, f: &mut FrameData) {
+        let stage = &w.stage;
+        for e in &w.enemies {
+            let theta = lerp_theta(e.prev.0, e.body.theta, alpha);
+            let y = lerp(e.prev.1, e.body.y, alpha);
+            if (y - self.camera.y).abs() > 13.0 {
+                continue;
+            }
+            let ((cw, ch), (ox, oy)) = (foes::CANVAS, foes::ORIGIN);
+            let mut canvas = Canvas::new(cw, ch, ox, oy);
+            // Turrets aim freely instead of facing left or right.
+            canvas.clear(e.facing < 0.0 && e.kind != EnemyKind::Turret);
+            foes::draw(&mut canvas, e);
+            let off = if e.kind == EnemyKind::Turret {
+                0.75
+            } else {
+                PLAY_OFFSET
+            };
+            let pos = world_at(&stage.profile, theta, y, off);
+            f.actors.push(Actor {
+                canvas: Arc::new(canvas),
+                pos,
+                pixel: hero::PIXEL,
+                flash: e.flash * 0.8,
+                ghost: None,
+            });
+            let hot = Vec3::new(1.0, 0.52, 0.18);
+            let centre = pos + Vec3::Y * e.body.height * 0.5;
+            f.light(
+                centre + radial(theta) * 0.9,
+                4.0,
+                hot * (0.5 + 3.0 * e.charge()),
+            );
+            if e.kind == EnemyKind::Turret {
+                self.draw_beam(w, theta, y, e, f);
+            }
+        }
+    }
+
+    /// A turret's warning line, then the beam itself.
+    fn draw_beam(
+        &self,
+        w: &World,
+        theta: f32,
+        y: f32,
+        e: &crate::game::enemies::Enemy,
+        f: &mut FrameData,
+    ) {
+        let firing = e.mood == Mood::Strike;
+        if !firing && e.charge() == 0.0 {
+            return;
+        }
+        let profile = &w.stage.profile;
+        let r = profile.radius_at(y) + PLAY_OFFSET;
+        let (mx, my) = e.muzzle();
+        let (ux, uy) = (e.aim.sin(), -e.aim.cos());
+        // Follow the tower's curve in short chords.
+        let at = |d: f32| {
+            world_at(
+                profile,
+                theta + (mx + ux * d) / r,
+                y + my + uy * d,
+                PLAY_OFFSET,
+            )
+        };
+        let hot = Vec3::new(1.0, 0.42, 0.14);
+        let n = 10;
+        for i in 0..n {
+            let (a, b) = (
+                at(TURRET_BEAM * i as f32 / n as f32),
+                at(TURRET_BEAM * (i + 1) as f32 / n as f32),
+            );
+            if firing {
+                let k = (e.timer * 14.0).min(1.0) * ((1.05 - e.timer) * 10.0).clamp(0.0, 1.0);
+                f.beam(
+                    RibbonKind::Beam,
+                    a,
+                    b,
+                    0.42 * k + 0.05,
+                    (hot * 3.0).extend(1.0),
+                );
+                if i % 3 == 1 {
+                    f.light(b + radial(theta) * 0.5, 5.5, hot * 5.0 * k);
+                }
+            } else {
+                let c = e.charge();
+                let blink = 0.55 + 0.45 * (self.time * (10.0 + 26.0 * c)).sin();
+                let v = hot * (0.3 + 1.1 * c * blink);
+                f.beam(RibbonKind::Beam, a, b, 0.035 + 0.05 * c, v.extend(0.8));
+            }
+        }
+    }
+
+    fn draw_shots(&self, w: &World, alpha: f32, f: &mut FrameData) {
+        let profile = &w.stage.profile;
+        for s in &w.shots {
+            let (theta, y) = (
+                lerp_theta(s.prev.0, s.theta, alpha),
+                lerp(s.prev.1, s.y, alpha),
+            );
+            let pos = world_at(profile, theta, y, PLAY_OFFSET + 0.1);
+            let c = Vec3::new(s.color[0] as f32, s.color[1] as f32, s.color[2] as f32) / 255.0;
+            let c = c * c;
+            let v = tangent(theta) * s.vx + Vec3::Y * s.vy;
+            if s.friendly {
+                let tail = Sprite::new(SpriteKind::Spark, pos, 0.13, (c * 4.5).extend(0.0));
+                f.sprites.push(tail.stretched(v * 0.018));
+                f.sprites.push(Sprite::new(
+                    SpriteKind::Glow,
+                    pos,
+                    0.42,
+                    (c * 1.2).extend(0.0),
+                ));
+            } else {
+                // Hostile bolts are fat, round and ringed: read as danger.
+                let pulse = 1.0 + 0.15 * (self.time * 30.0).sin();
+                f.sprites.push(Sprite::new(
+                    SpriteKind::Glow,
+                    pos,
+                    0.95 * pulse,
+                    (c * 1.5).extend(0.0),
+                ));
+                f.sprites.push(Sprite::new(
+                    SpriteKind::Glow,
+                    pos,
+                    0.30,
+                    Vec4::new(3.4, 2.8, 2.2, 0.0),
+                ));
+                f.sprites.push(Sprite::new(
+                    SpriteKind::Ring,
+                    pos,
+                    0.40 * pulse,
+                    (c * 2.2).extend(0.0),
+                ));
+                let tail = Sprite::new(
+                    SpriteKind::Spark,
+                    pos - v * 0.05,
+                    0.16,
+                    (c * 1.6).extend(0.0),
+                );
+                f.sprites.push(tail.stretched(v * 0.05));
+            }
+            f.light(pos + radial(theta) * 0.5, 4.5, c * 2.6);
+        }
+        for (n, a) in w.arcs.iter().enumerate() {
+            let (p, q) = (
+                world_at(profile, a.from.0, a.from.1, PLAY_OFFSET + 0.2),
+                world_at(profile, a.to.0, a.to.1, PLAY_OFFSET + 0.2),
+            );
+            let blue = Vec3::new(0.40, 0.66, 1.0);
+            let frame = (self.time * 40.0) as u64;
+            for strand in 0..2u64 {
+                let mut rng = Rng::new(frame * 7 + strand + n as u64 * 91);
+                let mut prev = p;
+                for i in 1..=8 {
+                    let k = i as f32 / 8.0;
+                    let jag = if i == 8 { 0.0 } else { 0.32 };
+                    let next = p.lerp(q, k)
+                        + Vec3::Y * rng.range(-jag, jag)
+                        + tangent(a.to.0) * rng.range(-jag, jag);
+                    f.beam(
+                        RibbonKind::Beam,
+                        prev,
+                        next,
+                        0.11,
+                        (blue * 2.8 * (a.life * 8.0).min(1.0)).extend(1.0),
+                    );
+                    prev = next;
+                }
+            }
+            f.light(q, 6.0, blue * 6.0);
+        }
+    }
+
+    fn draw_shrines(&self, w: &World, f: &mut FrameData) {
+        use crate::engine::frame::LocalInstance;
+        use crate::engine::mesh::{Mat, Prim};
+        use glam::{Mat4, Quat};
+        for (s, state) in w.stage.shrines.iter().zip(&w.shrines) {
+            if (s.y - self.camera.y).abs() > 14.0 {
+                continue;
+            }
+            // Set back against the wall so the hunter stands in front of it.
+            let base = frame_at(s.theta, world_at(&w.stage.profile, s.theta, s.y, 0.55));
+            let mut add =
+                |prim, at: Vec3, scale: Vec3, rot: Quat, mat, rgb: [f32; 3], glow: f32| {
+                    let m = base * Mat4::from_scale_rotation_translation(scale, rot, at);
+                    f.part(prim, LocalInstance::new(m, mat, rgb, glow));
+                };
+            let id = Quat::IDENTITY;
+            let iron = [0.24, 0.24, 0.28];
+            add(
+                Prim::Box,
+                Vec3::Y * 0.12,
+                Vec3::new(2.1, 0.24, 1.0),
+                id,
+                Mat::Iron,
+                iron,
+                0.0,
+            );
+            add(
+                Prim::Box,
+                Vec3::Y * 0.34,
+                Vec3::new(1.5, 0.22, 0.8),
+                id,
+                Mat::Brass,
+                [1.0; 3],
+                0.0,
+            );
+            add(
+                Prim::Taper,
+                Vec3::Y * 0.80,
+                Vec3::new(0.9, 0.75, 0.7),
+                id,
+                Mat::Iron,
+                iron,
+                0.0,
+            );
+            for x in [-0.95, 0.95] {
+                add(
+                    Prim::Box,
+                    Vec3::new(x, 1.3, -0.1),
+                    Vec3::new(0.24, 2.6, 0.3),
+                    id,
+                    Mat::Iron,
+                    iron,
+                    0.0,
+                );
+                add(
+                    Prim::Spire,
+                    Vec3::new(x, 3.0, -0.1),
+                    Vec3::new(0.3, 0.9, 0.3),
+                    id,
+                    Mat::Brass,
+                    [1.2; 3],
+                    0.0,
+                );
+            }
+            let glow = w.stage.palette.accent2;
+            let live = if state.used { 0.0 } else { 1.0 };
+            let bob = (self.time * 1.8).sin() * 0.07 * live;
+            let spin = Quat::from_rotation_z(self.time * 0.6 * live);
+            let heart = Vec3::new(0.0, 1.75 + bob - 0.35 * (1.0 - live), 0.05);
+            add(
+                Prim::Gear,
+                heart,
+                Vec3::new(0.95, 0.95, 0.14),
+                spin,
+                Mat::Brass,
+                [1.5; 3],
+                0.0,
+            );
+            add(
+                Prim::Sphere,
+                heart,
+                Vec3::splat(0.36),
+                id,
+                if state.used { Mat::Iron } else { Mat::Emissive },
+                if state.used { iron } else { glow.to_array() },
+                4.5 * live,
+            );
+            if !state.used {
+                let p = base.transform_point3(heart);
+                let pulse = 0.8 + 0.2 * (self.time * 2.4).sin();
+                f.light(p + radial(s.theta) * 0.9, 8.5, glow * 4.2 * pulse);
+                f.sprites.push(Sprite::new(
+                    SpriteKind::Glow,
+                    p,
+                    1.9,
+                    (glow * 0.34 * pulse).extend(0.0),
+                ));
+            }
+        }
+    }
+
+    /// The pylon grapple would catch right now.
+    fn grapple_hint(&self, w: &World) -> Option<usize> {
+        use crate::game::player::{Intent, Tech};
+        if !w.tech.has(Tech::Grapple) {
+            return None;
+        }
+        w.player
+            .best_anchor(&w.stage.course, &w.stage.profile, &Intent::default())
+    }
+
+    /// Horizontal screen position hint: how far the camera is behind.
+    #[cfg(test)]
+    fn lag(&self, w: &World) -> f32 {
+        delta_theta(self.camera.theta, w.player.body.theta).abs()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::timestep::SIM_DT;
+    use crate::game::autopilot::Autopilot;
+    use crate::game::stage::{expand, stage_def, tech_through};
+    use crate::game::stage_view;
+
+    /// Play a stage through the full presentation path and make sure the
+    /// camera keeps up and everything stays finite.
+    #[test]
+    fn scene_tracks_live_play() {
+        let stage = expand(4, &stage_def(4), 0);
+        let (geo, view) = stage_view::build(&stage);
+        assert!(geo.dynamic.len() > 5);
+        let mut w = World::new(stage, tech_through(4), Default::default());
+        let b = w.player.body;
+        let mut s = Scene::new(view, &w.stage, b.theta, b.y);
+        let mut bot = Autopilot::new(2);
+        for i in 0..(20.0 / SIM_DT) as u32 {
+            let input = bot.play(&w);
+            w.step(&input, SIM_DT);
+            if i % 2 == 0 {
+                let events = std::mem::take(&mut w.events);
+                s.update(&w, &events, 1.0, SIM_DT * 2.0);
+                let f = s.draw(&w, 1.0, 1.78);
+                assert!(f.view_proj.is_finite());
+                assert!(
+                    f.sprites
+                        .iter()
+                        .all(|p| p.pos.iter().all(|v| v.is_finite()))
+                );
+                assert!(
+                    f.ribbons
+                        .iter()
+                        .all(|r| r.pos.iter().all(|v| v.is_finite()))
+                );
+                // Vertical framing: half the visible height is about 7.5 m.
+                assert!(
+                    (s.camera.y - w.player.body.y).abs() < 8.5,
+                    "player left the frame"
+                );
+                assert!(s.lag(&w) * s.camera.radius < 9.0);
+            }
+            if w.outcome.is_some() {
+                break;
+            }
+        }
+    }
+}

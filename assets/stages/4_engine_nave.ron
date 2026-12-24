@@ -1,0 +1,67 @@
+#![enable(implicit_some, unwrap_variant_newtypes)]
+// STRATUM IV - grapple pylons over the widest drum in the tower (28 m).
+(
+    name: "The Engine Nave",
+    numeral: "IV",
+    altitude: (2000.0, 3000.0),
+    unlocks: [Grapple],
+    lore: [
+        "A cathedral, they called it, and knelt. The engine took it for maintenance and knelt back.",
+        "The pylons hum in the key of a prayer no one has dared to translate.",
+        "Hold the chain. Trust the arc. The nave was built for things that fly and things that fall.",
+    ],
+    palette: (
+        stone_a: (0.092, 0.118, 0.120), stone_b: (0.052, 0.072, 0.080),
+        block_columns: 34.0, wetness: 0.50,
+        metal: (0.090, 0.130, 0.128), rust: 0.40,
+        accent: (0.20, 0.78, 1.00), accent2: (1.00, 0.58, 0.16),
+        fog: (0.014, 0.036, 0.046), fog_density: 0.034,
+        abyss: (0.10, 0.62, 1.00),
+        sky_top: (0.004, 0.012, 0.022), sky_low: (0.018, 0.050, 0.062), stars: 0.60, storm: 0.60,
+        key: (0.74, 0.94, 1.00), key_strength: 2.0,
+        ambient_up: (0.070, 0.120, 0.145), ambient_down: (0.030, 0.060, 0.085),
+    ),
+    decor: (ribs: 16, rib_metal: true, cornice_every: 10.0, window: Glass, window_density: 0.50, pipes: 9, brass: true),
+    profile: [(0.0, 19.0), (22.0, 24.0), (46.0, 28.0), (70.0, 28.0), (90.0, 18.0), (110.0, 14.0)],
+    rising: (delay: 13.0, speed: 0.78, max_lag: 25.0),
+    sections: [
+        // Pylons in a row: swing, release, repeat.
+        (top: 23.0, content: Authored(
+            platforms: [
+                (start: 0.10, end: 0.38, y: 3.4),
+                (start: 0.84, end: 1.06, y: 6.0),
+                (start: 1.50, end: 1.74, y: 9.0),
+                (start: 1.90, end: 2.10, y: 12.4),
+                (start: 2.50, end: 2.74, y: 15.4),
+                (start: 2.88, end: 3.10, y: 19.0),
+            ],
+            anchors: [(0.62, 10.4), (1.29, 13.2), (2.31, 19.4)],
+            enemies: [(kind: Turret, theta: 1.98, y: 16.5), (kind: Halberdier, theta: 2.62, y: 15.4)],
+            torches: [(0.24, 5.8), (0.95, 8.4), (1.62, 11.4), (2.0, 14.8), (2.62, 17.8)],
+        )),
+        (top: 52.0, shrine: 4.6, content: Procedural(
+            seed: 401,
+            gap: (2.6, 6.4), rise: (2.4, 4.0), width: (3.4, 5.6),
+            styles: [(Static, 2.6), (Pylon, 2.4), (Gear, 1.4), (Slide, 1.4), (Belt, 1.2), (Lift, 1.0)],
+            turn: 0.20, tempo: (3.0, 4.4),
+            enemies: [(Halberdier, 2.0), (Gargoyle, 2.0), (Turret, 1.8)], enemy_every: 6.5,
+            hazards: [(Arc, 0.40)],
+        )),
+        (top: 81.0, content: Procedural(
+            seed: 402,
+            gap: (3.0, 6.8), rise: (2.6, 4.2), width: (3.2, 5.2),
+            styles: [(Static, 2.4), (Pylon, 2.4), (Gear, 1.6), (Slide, 1.4), (Belt, 1.2), (Crumble, 1.4)],
+            turn: 0.18, tempo: (2.8, 4.2),
+            enemies: [(Halberdier, 1.8), (Gargoyle, 2.2), (Turret, 2.0)], enemy_every: 6.0,
+            hazards: [(Arc, 0.44)],
+        )),
+        (top: 110.0, shrine: 4.6, content: Procedural(
+            seed: 403,
+            gap: (3.2, 7.0), rise: (2.8, 4.4), width: (3.0, 4.8),
+            styles: [(Static, 2.0), (Pylon, 2.6), (Gear, 1.8), (Slide, 1.6), (Lift, 1.4), (Crumble, 1.6), (Shaft, 0.8)],
+            turn: 0.18, tempo: (2.6, 4.0),
+            enemies: [(Halberdier, 1.8), (Gargoyle, 2.4), (Turret, 2.2)], enemy_every: 5.5,
+            hazards: [(Arc, 0.46)],
+        )),
+    ],
+)

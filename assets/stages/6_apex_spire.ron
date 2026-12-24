@@ -1,0 +1,67 @@
+#![enable(implicit_some, unwrap_variant_newtypes)]
+// STRATUM VI - everything at once, on the narrowest stone in the tower.
+(
+    name: "The Apex Spire",
+    numeral: "VI",
+    altitude: (4200.0, 5400.0),
+    unlocks: [DashReset],
+    lore: [
+        "There is no air left at this height, only weather and the memory of being watched.",
+        "The crown was never meant to be worn. It was meant to be reached, and it was meant to be lonely.",
+        "Look down once. Then never again. The tower turns for those who keep climbing.",
+    ],
+    palette: (
+        stone_a: (0.062, 0.062, 0.074), stone_b: (0.030, 0.030, 0.040),
+        block_columns: 38.0, wetness: 1.00,
+        metal: (0.100, 0.098, 0.112), rust: 0.05,
+        accent: (1.00, 0.13, 0.10), accent2: (0.62, 0.90, 1.00),
+        fog: (0.018, 0.018, 0.034), fog_density: 0.032,
+        abyss: (1.00, 0.08, 0.10),
+        sky_top: (0.002, 0.003, 0.010), sky_low: (0.026, 0.018, 0.036), stars: 1.00, storm: 1.00,
+        key: (0.80, 0.90, 1.00), key_strength: 2.6,
+        ambient_up: (0.085, 0.095, 0.150), ambient_down: (0.080, 0.022, 0.030),
+    ),
+    decor: (ribs: 9, rib_metal: true, cornice_every: 13.0, window: Slit, window_density: 0.62, pipes: 5, brass: false),
+    profile: [(0.0, 17.0), (26.0, 13.0), (54.0, 10.0), (84.0, 9.0), (118.0, 8.0)],
+    rising: (delay: 11.0, speed: 0.95, max_lag: 24.0),
+    sections: [
+        (top: 27.0, content: Authored(
+            platforms: [
+                (start: 0.20, end: 0.42, y: 4.8),
+                (start: 0.86, end: 1.06, y: 8.0, kind: Slide(amp: 0.14, period: 3.6, phase: 0.0)),
+                (start: 1.60, end: 1.82, y: 11.6),
+                (start: 2.02, end: 2.22, y: 16.4, kind: Phase(period: 3.8, duty: 0.62, offset: 0.2)),
+                (start: 2.90, end: 3.12, y: 19.4),
+                (start: 3.32, end: 3.52, y: 23.0, kind: Crumble),
+            ],
+            anchors: [(2.56, 23.6)],
+            hazards: [(kind: Arc, start: 1.60, end: 1.67, y: 11.6, h: 0.7)],
+            enemies: [(kind: Turret, theta: 1.2, y: 13.0), (kind: Gargoyle, theta: 2.5, y: 19.0)],
+            torches: [(0.31, 7.2), (1.71, 14.0), (3.01, 21.8)],
+        )),
+        (top: 57.0, shrine: 4.6, content: Procedural(
+            seed: 601,
+            gap: (3.4, 7.4), rise: (3.2, 5.4), width: (2.6, 4.4),
+            styles: [(Static, 2.0), (Phase, 2.0), (Slide, 1.6), (Pylon, 1.6), (Gear, 1.4), (Lift, 1.4), (Crumble, 1.8), (Shaft, 0.8)],
+            turn: 0.20, tempo: (2.8, 4.0),
+            enemies: [(Halberdier, 1.8), (Gargoyle, 2.4), (Turret, 2.4)], enemy_every: 5.0,
+            hazards: [(Arc, 0.36), (Spikes, 0.26), (Steam, 0.10)],
+        )),
+        (top: 87.0, shrine: -4.6, content: Procedural(
+            seed: 602,
+            gap: (3.6, 7.8), rise: (3.4, 5.6), width: (2.5, 4.0),
+            styles: [(Static, 1.8), (Phase, 2.2), (Slide, 1.8), (Pylon, 1.8), (Gear, 1.4), (Lift, 1.4), (Crumble, 2.0), (Shaft, 0.8)],
+            turn: 0.18, tempo: (2.6, 3.8),
+            enemies: [(Halberdier, 1.6), (Gargoyle, 2.4), (Turret, 2.6)], enemy_every: 4.8,
+            hazards: [(Arc, 0.40), (Spikes, 0.28), (Steam, 0.12)],
+        )),
+        (top: 118.0, content: Procedural(
+            seed: 603,
+            gap: (3.8, 8.0), rise: (3.6, 5.7), width: (2.4, 3.8),
+            styles: [(Static, 1.4), (Phase, 2.4), (Slide, 1.8), (Pylon, 1.8), (Gear, 1.6), (Lift, 1.6), (Crumble, 2.4)],
+            turn: 0.18, tempo: (2.5, 3.6),
+            enemies: [(Halberdier, 1.6), (Gargoyle, 2.6), (Turret, 2.6)], enemy_every: 4.5,
+            hazards: [(Arc, 0.44), (Spikes, 0.30)],
+        )),
+    ],
+)

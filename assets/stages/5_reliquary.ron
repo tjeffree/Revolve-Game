@@ -1,0 +1,66 @@
+#![enable(implicit_some, unwrap_variant_newtypes)]
+// STRATUM V - eight-way double dash; phase-shifting platforms.
+(
+    name: "The Reliquary",
+    numeral: "V",
+    altitude: (3000.0, 4200.0),
+    unlocks: [EightWayDash, DoubleDash],
+    lore: [
+        "Each relic is only here some of the time. The rest of the time, something else is.",
+        "They sealed the saints in glass so the light would have to go through them first.",
+        "The floor is a matter of faith on this level. Step when it believes in you.",
+    ],
+    palette: (
+        stone_a: (0.098, 0.082, 0.130), stone_b: (0.052, 0.046, 0.082),
+        block_columns: 42.0, wetness: 0.85,
+        metal: (0.115, 0.100, 0.150), rust: 0.10,
+        accent: (0.78, 0.26, 1.00), accent2: (0.36, 0.86, 1.00),
+        fog: (0.020, 0.014, 0.036), fog_density: 0.036,
+        abyss: (0.56, 0.12, 1.00),
+        sky_top: (0.006, 0.004, 0.020), sky_low: (0.026, 0.016, 0.046), stars: 1.00, storm: 0.35,
+        key: (0.84, 0.76, 1.00), key_strength: 2.1,
+        ambient_up: (0.098, 0.090, 0.155), ambient_down: (0.060, 0.026, 0.090),
+    ),
+    decor: (ribs: 12, rib_metal: true, cornice_every: 12.0, window: Glass, window_density: 0.62, pipes: 3, brass: true),
+    profile: [(0.0, 14.0), (20.0, 10.0), (46.0, 12.0), (68.0, 21.0), (92.0, 11.0), (112.0, 9.0)],
+    rising: (delay: 12.0, speed: 0.86, max_lag: 24.0),
+    sections: [
+        // Straight up: every step wants an upward dash.
+        (top: 25.0, content: Authored(
+            platforms: [
+                (start: 0.20, end: 0.52, y: 4.6),
+                (start: 0.70, end: 0.98, y: 9.6, kind: Phase(period: 4.0, duty: 0.66, offset: 0.0)),
+                (start: 1.20, end: 1.50, y: 14.0),
+                (start: 0.78, end: 1.04, y: 17.6, kind: Phase(period: 4.0, duty: 0.66, offset: 0.5)),
+                (start: 0.24, end: 0.56, y: 21.6),
+            ],
+            anchors: [(1.0, 24.0)],
+            enemies: [(kind: Gargoyle, theta: 1.35, y: 17.6), (kind: Turret, theta: 0.5, y: 13.5)],
+            torches: [(0.36, 7.0), (1.35, 16.4), (0.40, 24.0)],
+        )),
+        (top: 54.0, shrine: -4.6, content: Procedural(
+            seed: 501,
+            gap: (3.0, 7.0), rise: (3.0, 5.2), width: (3.0, 5.0),
+            styles: [(Static, 2.4), (Phase, 2.6), (Slide, 1.4), (Pylon, 1.2), (Gear, 1.2), (Crumble, 1.4)],
+            turn: 0.20, tempo: (3.4, 4.6),
+            enemies: [(Halberdier, 1.8), (Gargoyle, 2.4), (Turret, 2.0)], enemy_every: 6.0,
+            hazards: [(Arc, 0.34), (Spikes, 0.20)],
+        )),
+        (top: 83.0, content: Procedural(
+            seed: 502,
+            gap: (3.4, 7.6), rise: (3.2, 5.4), width: (2.8, 4.6),
+            styles: [(Static, 2.0), (Phase, 2.8), (Slide, 1.6), (Pylon, 1.4), (Gear, 1.4), (Lift, 1.4), (Crumble, 1.4)],
+            turn: 0.18, tempo: (3.0, 4.2),
+            enemies: [(Halberdier, 1.8), (Gargoyle, 2.4), (Turret, 2.2)], enemy_every: 5.5,
+            hazards: [(Arc, 0.36), (Spikes, 0.22)],
+        )),
+        (top: 112.0, shrine: 4.6, content: Procedural(
+            seed: 503,
+            gap: (3.6, 7.8), rise: (3.4, 5.6), width: (2.7, 4.2),
+            styles: [(Static, 1.8), (Phase, 3.0), (Slide, 1.8), (Pylon, 1.4), (Gear, 1.4), (Lift, 1.4), (Shaft, 0.8), (Crumble, 1.6)],
+            turn: 0.18, tempo: (2.8, 4.0),
+            enemies: [(Halberdier, 1.6), (Gargoyle, 2.4), (Turret, 2.4)], enemy_every: 5.0,
+            hazards: [(Arc, 0.40), (Spikes, 0.24)],
+        )),
+    ],
+)

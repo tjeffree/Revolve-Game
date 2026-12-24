@@ -1,5 +1,5 @@
 //! Lists the recordings in `assets/sound`, so that all of them are built into
-//! the game without being named one by one.
+//! the game without being named one by one, and gives the exe its icon.
 
 use std::path::Path;
 use std::{env, fs};
@@ -28,4 +28,21 @@ fn main() {
     out += "];\n";
     let to = Path::new(&env::var("OUT_DIR").unwrap()).join("sounds.rs");
     fs::write(to, out).unwrap();
+    icon();
+}
+
+/// Explorer, the taskbar and Steam all show the icon found inside the exe.
+/// `main.rs` loads it by its number, 1, for the window.
+fn icon() {
+    println!("cargo::rerun-if-changed=assets/icon.ico");
+    if env::var_os("CARGO_CFG_WINDOWS").is_none() {
+        return;
+    }
+    winresource::WindowsResource::new()
+        .set_icon_with_id("assets/icon.ico", "1")
+        // What Task Manager and the taskbar call it.
+        .set("FileDescription", "REVOLVE")
+        .set("ProductName", "REVOLVE")
+        .compile()
+        .expect("could not put the icon into the exe");
 }

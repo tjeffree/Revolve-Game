@@ -25,7 +25,7 @@ use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::PhysicalKey;
-use winit::window::{Fullscreen, Window, WindowId};
+use winit::window::{Fullscreen, Window, WindowAttributes, WindowId};
 
 const HELP: &str = "\
 REVOLVE
@@ -176,6 +176,26 @@ fn fullscreen(d: &Display) -> Option<Fullscreen> {
     d.fullscreen.then_some(Fullscreen::Borderless(None))
 }
 
+/// Show the exe's own icon on the title bar and the taskbar. A window has none
+/// until it is given one.
+#[cfg(windows)]
+fn with_icon(attrs: WindowAttributes, scale: f64) -> WindowAttributes {
+    use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
+    let icon = |side: f64| {
+        let side = (side * scale).round() as u32;
+        // 1 is the number `build.rs` gives it.
+        winit::window::Icon::from_resource(1, Some((side, side).into())).ok()
+    };
+    attrs
+        .with_window_icon(icon(16.0))
+        .with_taskbar_icon(icon(32.0))
+}
+
+#[cfg(not(windows))]
+fn with_icon(attrs: WindowAttributes, _: f64) -> WindowAttributes {
+    attrs
+}
+
 impl Host {
     fn run_commands(&mut self, el: &ActiveEventLoop) {
         for c in std::mem::take(&mut self.app.commands) {
@@ -245,6 +265,8 @@ impl ApplicationHandler for Host {
             .with_min_inner_size(winit::dpi::PhysicalSize::new(640, 360))
             .with_inner_size(winit::dpi::PhysicalSize::new(w, h))
             .with_fullscreen(fullscreen(&d));
+        let scale = el.primary_monitor().map_or(1.0, |m| m.scale_factor());
+        let attrs = with_icon(attrs, scale);
         let made = el
             .create_window(attrs)
             .map_err(|e| format!("could not open a window: {e}"))

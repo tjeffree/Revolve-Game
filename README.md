@@ -7,9 +7,10 @@ with a gothic hunter drawn in pixel art and lit by the 3D world around him.
 ![The hunter swings a burning mace as lightning leaps between two guards](docs/screenshots/cover.jpg)
 
 Written in Rust on a purpose-built engine (`winit` + `wgpu` + `glam`). The game
-has no image or model files: stonework and characters are all generated in code. The
-effects are made from public-domain recordings, and the score is played live by
-recorded strings, organ, harpsichord, bells and drums as you climb.
+has no model files, and its only image file is the icon: stonework and characters
+are all generated in code, and so was that. The effects are made from
+public-domain recordings, and the score is played live by recorded strings,
+organ, harpsichord, bells and drums as you climb.
 
 ## The six strata
 
@@ -211,6 +212,7 @@ src/ui/                menus, HUD, loading, settings and shrine screens
 assets/shaders/        WGSL
 assets/stages/         one .ron file per stratum
 assets/towers/         one .ron file per sister tower
+assets/icon.ico        the icon, drawn by `src/game/hero/icon.rs`
 assets/sound/          effects and instrument notes, as small Ogg files
 tools/sounds/          the script that makes them from the original recordings
 ```
@@ -291,6 +293,13 @@ REVOLVE_HERO=folder    cargo test hero_strips  -- --ignored
 
 The last draws every one of the hunter's moves frame by frame at 60 a second.
 `REVOLVE_TAKE=run,combo` picks moves, and `REVOLVE_BLADE=HalberdSaw` a blade.
+
+The icon is drawn by the same code. After changing it, or the hunter, redraw it
+with this and build again:
+
+```
+REVOLVE_ICON=assets/icon.ico cargo test draw_the_icon -- --ignored
+```
 
 ## Credits
 

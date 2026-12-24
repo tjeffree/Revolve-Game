@@ -44,6 +44,10 @@ lto = "thin"
 codegen-units = 4
 strip = "debuginfo"
 
+# Puts the icon and the game's name into the exe on Windows.
+[build-dependencies]
+winresource = { version = "0.1.34", default-features = false }
+
 # Validates every WGSL module in `cargo test`, with readable errors.
 [dev-dependencies]
 naga = { version = "31.0.0", features = ["wgsl-in"] }

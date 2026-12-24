@@ -12,6 +12,8 @@ use std::f32::consts::{PI, TAU};
 
 mod body;
 mod clips;
+#[cfg(test)]
+mod icon;
 mod motion;
 #[cfg(test)]
 mod takes;

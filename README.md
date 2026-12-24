@@ -8,7 +8,14 @@ Written in Rust on a purpose-built engine (`winit` + `wgpu` + `glam`). There are
 no image, model or sound files: stonework, characters, music and effects are all
 generated in code. Only the two fonts are third-party.
 
-## Run
+## Play
+
+Download the latest Windows build from
+[Releases](https://github.com/tjeffree/Revolve-Game/releases/latest), unzip it
+and run `revolve.exe`. It is not signed, so Windows may ask before it starts it
+the first time: choose *More info*, then *Run anyway*.
+
+## Build
 
 ```
 cargo run --release
@@ -122,6 +129,12 @@ repeating the climb.
 | `--smoke-frames 60` | Exit after 60 frames |
 
 `WGPU_BACKEND=dx12` or `vulkan` picks the graphics API.
+
+## Releases
+
+Every push to `main` is tested and, if it passes, published as a new release by
+`.github/workflows/release.yml`. Changes to Markdown files alone are skipped.
+Raise `version` in `Cargo.toml` to change the first part of the name.
 
 ## Where things are
 

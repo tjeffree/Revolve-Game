@@ -1,0 +1,96 @@
+# Tests every change, and publishes a Windows build of everything that lands on
+# main. Each one gets its own release, named after the version in Cargo.toml and
+# the number of the run that built it.
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # Let a build of main finish, so that no release is left half made.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # No Visual C++ runtime to install: the game is a single file.
+  RUSTFLAGS: -C target-feature=+crt-static
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable --no-self-update && rustup default stable
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: test-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      # Includes the bot climbing all twelve towers and beating every Warden.
+      - run: cargo test --locked
+
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    outputs:
+      tag: ${{ steps.pack.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable --no-self-update && rustup default stable
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: build-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      - run: cargo build --release --locked
+      - name: Pack
+        id: pack
+        shell: pwsh
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          $tag = "v$version-build.$env:GITHUB_RUN_NUMBER"
+          $dir = "Revolve"
+          New-Item -ItemType Directory $dir | Out-Null
+          Copy-Item target/release/revolve.exe, README.md $dir
+          # The fonts are built into the game, and their licence travels with it.
+          Copy-Item assets/fonts/OFL-*.txt $dir
+          Compress-Archive $dir "revolve-$tag-windows-x64.zip"
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+      - name: Check that it starts
+        shell: bash
+        run: ./Revolve/revolve.exe --help | grep -q REVOLVE
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: revolve-*.zip
+          retention-days: 14
+
+  # Only main is released, and only once the tests have passed.
+  publish:
+    needs: [test, build]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: >
+          gh release create "$TAG" revolve-*.zip
+          --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA"
+          --title "REVOLVE ${TAG#v}" --generate-notes

@@ -245,6 +245,16 @@ impl Input {
         self.detected
     }
 
+    /// Like [`Self::label`], but names the direction on a controller, where
+    /// every direction shares the one stick.
+    pub fn cap(&self, a: Action) -> String {
+        let direction = matches!(a, Action::Up | Action::Down | Action::Left | Action::Right);
+        match self.device {
+            Device::Pad if direction => format!("{a:?}"),
+            _ => self.label(a),
+        }
+    }
+
     /// Name of the control for `a` on whichever device was used last.
     pub fn label(&self, a: Action) -> String {
         match self.device {

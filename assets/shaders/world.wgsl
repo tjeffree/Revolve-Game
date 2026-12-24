@@ -21,6 +21,8 @@ const M_BELT: u32 = 9u;
 const M_PHASE: u32 = 10u;
 const M_SLAG: u32 = 11u;
 const M_FAR: u32 = 12u;
+const M_GRATING: u32 = 13u;
+const M_ARROWS: u32 = 14u;
 
 struct VsIn {
     @location(0) pos: vec3<f32>,
@@ -33,6 +35,7 @@ struct VsIn {
 struct CylInst {
     @location(5) offset: vec4<f32>, // dtheta, dy, dr, material phase
     @location(6) tint: vec4<f32>,   // rgb multiplier, visibility
+    @location(7) warp: vec4<f32>,   // climb per radian, white heat, -
 };
 
 struct LocalInst {
@@ -55,7 +58,11 @@ struct VsOut {
 };
 
 fn cyl_vertex(v: VsIn, i: CylInst) -> vec3<f32> {
-    return vec3<f32>(v.pos.x + i.offset.x, v.pos.y + i.offset.y, v.pos.z + i.offset.z);
+    return vec3<f32>(
+        v.pos.x + i.offset.x,
+        v.pos.y + i.offset.y + i.warp.x * v.pos.x,
+        v.pos.z + i.offset.z,
+    );
 }
 
 fn local_world(v: VsIn, i: LocalInst) -> vec3<f32> {
@@ -76,7 +83,7 @@ fn vs_cyl(v: VsIn, i: CylInst) -> VsOut {
     o.color = vec4<f32>(v.color.rgb * i.tint.rgb, v.color.a);
     o.cyl = c;
     o.mat_id = v.mat_id;
-    o.params = vec4<f32>(i.offset.w, 0.0, i.tint.a, 0.0);
+    o.params = vec4<f32>(i.offset.w, i.warp.y, i.tint.a, 0.0);
     return o;
 }
 
@@ -101,9 +108,42 @@ fn vs_local(v: VsIn, i: LocalInst) -> VsOut {
     return o;
 }
 
+struct ShadowOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) @interpolate(flat) mat_id: u32,
+};
+
 @vertex
-fn vs_shadow_cyl(v: VsIn, i: CylInst) -> @builtin(position) vec4<f32> {
-    return g.light_vp * vec4<f32>(cyl_to_world(cyl_vertex(v, i)), 1.0);
+fn vs_shadow_cyl(v: VsIn, i: CylInst) -> ShadowOut {
+    var o: ShadowOut;
+    o.clip = g.light_vp * vec4<f32>(cyl_to_world(cyl_vertex(v, i)), 1.0);
+    o.uv = v.uv;
+    o.mat_id = v.mat_id;
+    return o;
+}
+
+@fragment
+fn fs_shadow_cyl(in: ShadowOut) {
+    if (in.mat_id == M_ARROWS || (in.mat_id == M_GRATING && lattice(in.uv) < 0.5)) { discard; }
+}
+
+// 1 on the bars of an open iron lattice, 0 in its holes. `uv` in metres.
+fn lattice(uv: vec2<f32>) -> f32 {
+    let q = uv / 0.50;
+    let d = abs(fract(vec2<f32>(q.x + q.y, q.x - q.y)) - 0.5);
+    return step(0.375, max(d.x, d.y));
+}
+
+// An upward chevron in a unit cell.
+fn chevron(p: vec2<f32>) -> f32 {
+    let x = abs(p.x - 0.5);
+    let bar = abs(p.y - (0.68 - x * 1.05));
+    return (1.0 - smoothstep(0.085, 0.13, bar)) * (1.0 - smoothstep(0.27, 0.31, x));
+}
+
+fn arrow_shape(uv: vec2<f32>) -> f32 {
+    return chevron(vec2<f32>(fract(uv.x), fract(uv.y / 0.62 - g.cam_pos.w * 0.55)));
 }
 
 @vertex
@@ -161,6 +201,94 @@ fn panels(uv: vec2<f32>, size: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(seam, rivet, tilt);
 }
 
+fn wall_blocks(in: VsOut) -> Blocks {
+    // Block size follows the nominal radius, not the recessed one.
+    return masonry(vec3<f32>(in.cyl.xy, in.color.a), g.stone_a.w, 0.92);
+}
+
+// A breach takes the wall away one ashlar at a time.
+fn is_breached(in: VsOut) -> bool {
+    let hole = 1.0 - in.color.g;
+    if (hole <= 0.002) { return false; }
+    return hole > 0.16 + wall_blocks(in).id * 0.62;
+}
+
+// Which skin the wall wears here: 0 bare stone, 1 or 2 for the stage's two
+// skins; y is the distance to the nearest border between them.
+fn wall_zone(in: VsOut) -> vec2<f32> {
+    let drift = (fbm(in.world * 0.12, 3) - 0.44) * 2.3 + (vnoise(in.world * 0.9) - 0.5) * 0.24;
+    let v = cos(in.cyl.x - g.skin.x) * 0.9 + drift;
+    let zone = select(select(0.0, 2.0, v < -g.skin.y), 1.0, v > g.skin.y);
+    return vec2<f32>(zone, min(abs(v - g.skin.y), abs(v + g.skin.y)));
+}
+
+// Skins must match `Skin` in src/game/architecture.rs.
+fn wall_skin(kind: u32, in: VsOut, n: vec3<f32>, b: Blocks, s0: Surface) -> Surface {
+    var s = s0;
+    let w = in.world;
+    let T = cyl_tangent(in.cyl.x);
+    let UP = vec3<f32>(0.0, 1.0, 0.0);
+    let uv = vec2<f32>(in.uv.x, in.cyl.y);
+    let grain = fbm(w * 1.7, 4);
+    switch kind {
+        case 0u: { // weathered sandstone
+            let strata = 0.78 + 0.44 * vnoise(vec3<f32>(w.x * 0.5, w.y * 6.0, w.z * 0.5));
+            let mortar = 1.0 - smoothstep(0.01, 0.07, b.edge);
+            s.albedo = mix(vec3<f32>(0.165, 0.118, 0.072), vec3<f32>(0.088, 0.064, 0.044), b.id * 0.6 + grain * 0.5);
+            s.albedo *= strata * (1.0 - 0.5 * mortar);
+            s.rough = 0.95;
+            s.normal = normalize(n + (T * b.tilt.x + UP * b.tilt.y) * 0.40
+                + (vec3<f32>(vnoise(w * 7.0), vnoise(w * 7.0 + 5.1), vnoise(w * 7.0 + 9.7)) - 0.5) * 0.45);
+        }
+        case 1u: { // riveted cast-iron bulkhead
+            let p = panels(uv, vec2<f32>(2.7, 2.2));
+            let rust = smoothstep(0.42, 0.78, grain) * max(g.metal.w, 0.25);
+            s.albedo = mix(g.metal.rgb * (0.7 + 0.5 * grain), vec3<f32>(0.120, 0.054, 0.028), rust);
+            s.albedo *= (1.0 - 0.75 * p.x) * (1.0 + 0.6 * p.y);
+            s.metal = mix(0.8, 0.15, rust);
+            s.rough = mix(0.42, 0.88, rust);
+            s.normal = normalize(n + (T * p.z + UP * p.w) * 0.5 + (vnoise(w * 12.0) - 0.5) * 0.10);
+        }
+        case 2u: { // scorched slag
+            let lump = fbm(w * 0.9, 4);
+            let v = abs(fbm(w * 1.3 + 4.0, 4) - 0.46);
+            let crack = 1.0 - smoothstep(0.002, 0.016, v);
+            let breath = 0.55 + 0.45 * sin(g.cam_pos.w * 0.8 + w.y * 0.7 + w.x * 0.4);
+            s.albedo = vec3<f32>(0.052, 0.046, 0.044) * (0.5 + lump);
+            s.rough = mix(0.9, 0.35, smoothstep(0.5, 0.7, lump));
+            s.normal = normalize(n + (vec3<f32>(vnoise(w * 2.2), vnoise(w * 2.2 + 3.3), vnoise(w * 2.2 + 8.1)) - 0.5) * 1.1);
+            // Hot only in patches, where the furnace behind still reaches it.
+            let reach = smoothstep(0.46, 0.66, fbm(w * 0.22 + 2.0, 3));
+            s.emissive = g.accent.rgb * crack * breath * (0.03 + 0.30 * reach);
+        }
+        case 3u: { // oxidised copper sheet
+            let p = panels(uv, vec2<f32>(3.3, 1.5));
+            let run = fbm(vec3<f32>(w.x * 1.2, w.y * 0.18, w.z * 1.2), 3);
+            let green = smoothstep(0.34, 0.60, grain * 0.6 + run * 0.5);
+            s.albedo = mix(vec3<f32>(0.34, 0.155, 0.078), vec3<f32>(0.070, 0.190, 0.155), green);
+            s.albedo *= (1.0 - 0.6 * p.x) * (0.8 + 0.4 * grain);
+            s.metal = mix(0.75, 0.05, green);
+            s.rough = mix(0.36, 0.86, green);
+            s.normal = normalize(n + (T * p.z + UP * p.w) * 0.35 + (vnoise(w * 3.0) - 0.5) * 0.16);
+        }
+        default: { // cracked obsidian plate
+            let q = w * 0.62 + vnoise(w * 0.8) * 0.9;
+            let id = floor(q);
+            let f = abs(fract(q) - 0.5);
+            let seam = smoothstep(0.478, 0.499, max(f.x, max(f.y, f.z)));
+            let lean = vec3<f32>(hash31(id), hash31(id + 3.7), hash31(id + 8.2)) - 0.5;
+            s.albedo = vec3<f32>(0.058, 0.050, 0.078) * (0.7 + 0.6 * grain);
+            s.rough = 0.24;
+            s.metal = 0.25;
+            s.normal = normalize(n + lean * 0.75);
+            // Only some seams are live, and they come and go.
+            let live = smoothstep(0.50, 0.68, fbm(w * 0.30 + g.cam_pos.w * 0.05, 3));
+            s.emissive = g.accent2.rgb * seam * live * 0.16;
+        }
+    }
+    return s;
+}
+
 fn surface(in: VsOut, n: vec3<f32>) -> Surface {
     var s: Surface;
     s.normal = n;
@@ -178,7 +306,9 @@ fn surface(in: VsOut, n: vec3<f32>) -> Surface {
             let grain = fbm(in.world * 1.7, 4);
             let fine = vnoise(in.world * 9.0);
             let is_wall = in.mat_id == M_WALL;
-            let b = masonry(in.cyl, g.stone_a.w, select(0.62, 0.92, is_wall));
+            var b: Blocks;
+            if (is_wall) { b = wall_blocks(in); } else { b = masonry(in.cyl, g.stone_a.w, 0.62); }
+            let color = select(in.color.rgb, vec3<f32>(1.0), is_wall);
             let tone = 0.62 + 0.55 * grain + 0.30 * (b.id - 0.5) + 0.12 * (fine - 0.5);
             var stone = mix(g.stone_a.rgb, g.stone_b.rgb, clamp(b.id * 0.7 + grain * 0.5 - 0.2, 0.0, 1.0));
             stone *= tone;
@@ -188,10 +318,22 @@ fn surface(in: VsOut, n: vec3<f32>) -> Surface {
             // Weeping stains run down from the courses.
             let drip = smoothstep(0.55, 0.85, fbm(vec3<f32>(in.world.x * 1.6, in.world.y * 0.16, in.world.z * 1.6), 3));
             stone *= 1.0 - 0.45 * drip * wall_amt;
-            s.albedo = stone * in.color.rgb * select(1.0, 0.62, is_wall);
+            s.albedo = stone * color * select(1.0, 0.62, is_wall);
             s.rough = mix(0.92, 0.38, drip * g.stone_b.w);
             s.normal = normalize(n + (T * b.tilt.x + UP * b.tilt.y) * 0.55 * wall_amt
                 + (vec3<f32>(fine, vnoise(in.world * 9.0 + 7.3), vnoise(in.world * 9.0 + 13.1)) - 0.5) * 0.28);
+            if (is_wall) {
+                let zone = wall_zone(in);
+                if (zone.x > 0.5) {
+                    s = wall_skin(u32(select(g.skin.w, g.skin.z, zone.x < 1.5) + 0.5), in, n, b, s);
+                    s.albedo *= 0.72;
+                }
+                // A dark, ragged join where one skin gives way to another.
+                s.albedo *= 0.35 + 0.65 * smoothstep(0.0, 0.055, zone.y);
+                // Fresh, unweathered stone round the lip of a breach.
+                let lip = (1.0 - in.color.g) - (0.16 + b.id * 0.62);
+                s.albedo *= 1.0 + 0.8 * smoothstep(-0.14, 0.0, lip) * step(0.002, 1.0 - in.color.g);
+            }
             if (in.mat_id == M_CRACKED) {
                 // Glowing fissures that widen as the ledge gives way.
                 let cp = in.world * 2.4;
@@ -199,7 +341,7 @@ fn surface(in: VsOut, n: vec3<f32>) -> Surface {
                 let w = 0.012 + 0.07 * in.params.x;
                 let crack = 1.0 - smoothstep(w * 0.3, w, v);
                 s.albedo *= 1.0 - 0.8 * crack;
-                s.emissive = g.accent.rgb * crack * (0.9 + 5.0 * in.params.x);
+                s.emissive = g.accent.rgb * crack * (0.55 + 5.4 * in.params.x);
             }
         }
         case M_IRON, M_BRASS: {
@@ -283,6 +425,23 @@ fn surface(in: VsOut, n: vec3<f32>) -> Surface {
             s.albedo = vec3<f32>(0.02);
             s.emissive = g.abyss.rgb * (0.04 + 1.5 * hot) + g.abyss.rgb * g.abyss.rgb * hot * 1.3;
         }
+        case M_GRATING: {
+            let wear = fbm(in.world * 2.3, 3);
+            s.albedo = g.metal.rgb * (0.8 + 0.6 * wear) * in.color.rgb;
+            s.metal = 0.75;
+            s.rough = 0.42;
+            s.normal = normalize(n + (vnoise(in.world * 11.0) - 0.5) * 0.2);
+            s.emissive = in.color.rgb * in.color.a;
+        }
+        case M_ARROWS: {
+            // Brighten for a player who could jump up through this right now.
+            let to_p = in.world - g.player.xyz;
+            let under = smoothstep(-0.8, 0.6, to_p.y) * exp(-dot(to_p, to_p) * 0.035);
+            let fade = smoothstep(0.0, 0.28, in.uv.y) * (1.0 - smoothstep(0.84, 1.05, in.uv.y));
+            s.albedo = vec3<f32>(0.0);
+            s.emissive = in.color.rgb * arrow_shape(in.uv) * fade
+                * (0.34 + 2.2 * under * g.player.w);
+        }
         case M_FAR: {
             // Distant spires: near-black silhouettes with a few lit windows.
             let cell = in.uv * vec2<f32>(7.0, 46.0);
@@ -290,7 +449,7 @@ fn surface(in: VsOut, n: vec3<f32>) -> Surface {
             let pane = step(f.x, 0.11) * step(f.y, 0.17) * (1.0 - facing);
             let w = hash21(floor(cell) + floor(in.normal.xz * 7.0)) * pane;
             s.albedo = in.color.rgb * 0.4;
-            s.emissive = g.accent.rgb * step(0.965, w) * 0.42;
+            s.emissive = g.accent.rgb * step(0.965, w) * 0.42 + in.color.rgb * in.color.a;
         }
         default: {}
     }
@@ -313,6 +472,13 @@ fn brdf(s: Surface, L: vec3<f32>, V: vec3<f32>) -> vec3<f32> {
     let F = f0 + (1.0 - f0) * pow(1.0 - max(dot(H, V), 0.0), 5.0);
     let diff = s.albedo * (1.0 - s.metal) / PI;
     return (diff + min(D * G, 12.0) * F) * ndl;
+}
+
+fn behind_clouds(color: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
+    let to = world - g.cam_pos.xyz;
+    let d = length(to);
+    let decks = cloud_decks(g.cam_pos.xyz, to / d, d);
+    return color * (1.0 - decks.a) + decks.rgb;
 }
 
 fn shade(in: VsOut, front: bool) -> vec4<f32> {
@@ -361,20 +527,24 @@ fn shade(in: VsOut, front: bool) -> vec4<f32> {
         // The sea of slag burns near the tower and dies into the horizon.
         let d = length(in.world.xz - g.cam_pos.xz * 0.6);
         let horizon = mix(g.sky_low.rgb, g.sky_top.rgb, 0.18) + g.abyss.rgb * 0.004;
-        return vec4<f32>(mix(horizon, color, exp(-pow(d * 0.034, 1.7))), 1.0);
+        let sea = mix(horizon, color, exp(-pow(d * 0.034, 1.7)));
+        return vec4<f32>(behind_clouds(sea, in.world), 1.0);
     }
     if (in.mat_id == M_FAR) {
         // Spires sit far outside the normal fog range; fade them by altitude.
         let horizon = mix(g.sky_low.rgb, g.sky_top.rgb, 0.18) + g.abyss.rgb * 0.004;
         let sunk = exp(-max(in.world.y - g.abyss.w - 6.0, 0.0) / 24.0);
         let body = mix(g.fog.rgb * 0.62, color, 0.16) + s.emissive * 0.4;
-        return vec4<f32>(mix(body, horizon, sunk), 1.0);
+        return vec4<f32>(behind_clouds(mix(body, horizon, sunk), in.world), 1.0);
     }
     return vec4<f32>(apply_fog(color, in.world), 1.0);
 }
 
 @fragment
 fn fs_world(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    if (in.mat_id == M_GRATING && lattice(in.uv) < 0.5) { discard; }
+    if (in.mat_id == M_ARROWS && arrow_shape(in.uv) < 0.35) { discard; }
+    if (in.mat_id == M_WALL && is_breached(in)) { discard; }
     // Screen-door transparency for phasing platforms: no sorting needed.
     if (in.params.z < 0.995) {
         let p = vec2<u32>(in.clip.xy);

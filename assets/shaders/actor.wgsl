@@ -8,7 +8,7 @@
 struct ActorInst {
     @location(0) pos: vec4<f32>,    // world origin (feet), metres per pixel
     @location(1) cell: vec4<f32>,   // sheet x, y, w, h in texels
-    @location(2) origin: vec4<f32>, // origin inside the cell, white flash, -
+    @location(2) origin: vec4<f32>, // origin inside the cell, white flash, lift
     @location(3) ghost: vec4<f32>,  // additive colour, amount (0 = solid)
 };
 
@@ -45,7 +45,12 @@ fn world_of(o: ActorOut, px: vec2<f32>) -> vec3<f32> {
 @vertex
 fn vs_actor(@builtin(vertex_index) vi: u32, a: ActorInst) -> ActorOut {
     var o = place(vi, a);
-    o.clip = g.view_proj * vec4<f32>(world_of(o, o.px), 1.0);
+    let w = world_of(o, o.px);
+    o.clip = g.view_proj * vec4<f32>(w, 1.0);
+    // Sort as if `lift` metres nearer, without moving on screen: characters
+    // pass in front of an open grate instead of being cut in half by it.
+    let near = g.view_proj * vec4<f32>(w + normalize(g.cam_pos.xyz - w) * a.origin.w, 1.0);
+    o.clip.z = near.z / near.w * o.clip.w;
     return o;
 }
 
@@ -96,7 +101,11 @@ fn fs_actor(in: ActorOut) -> @location(0) vec4<f32> {
 
     var c = t.rgb * light;
     if (lit_self) { c = t.rgb * t.rgb * 1.55; }
-    c = mix(c, vec3<f32>(2.6, 2.5, 2.3), in.origin.z);
+    c = mix(c, vec3<f32>(2.6, 2.5, 2.3), max(in.origin.z, 0.0));
+    // Seen through the masonry, as if by the light of the crypt behind.
+    let shade = max(-in.origin.z, 0.0);
+    let tone = dot(t.rgb, vec3<f32>(0.3, 0.6, 0.1));
+    c = mix(c, g.accent2.rgb * (0.10 + 0.65 * tone), shade);
     return vec4<f32>(c, 1.0);
 }
 

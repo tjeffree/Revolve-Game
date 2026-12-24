@@ -51,6 +51,9 @@ struct Globals {
     accent: [f32; 4],
     accent2: [f32; 4],
     player: [f32; 4],
+    skin: [f32; 4],
+    cloud_y: [f32; 4],
+    cloud_d: [f32; 4],
 }
 
 #[repr(C)]
@@ -127,7 +130,7 @@ fn pack_actors(
         let raw = ActorRaw {
             pos: a.pos.extend(a.pixel).to_array(),
             cell: [at.0 as f32, at.1 as f32, w as f32, h as f32],
-            origin: [a.canvas.ox as f32, a.canvas.oy as f32, a.flash, 0.0],
+            origin: [a.canvas.ox as f32, a.canvas.oy as f32, a.flash, a.lift],
             ghost: a.ghost.map_or([0.0; 4], |g| g.to_array()),
         };
         if a.ghost.is_some() {
@@ -805,7 +808,7 @@ impl Renderer {
             (layout(scene), layout(shadow), layout(post), layout(ui));
 
         let vertex_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32x4, 4 => Uint32];
-        let cyl_attrs = wgpu::vertex_attr_array![5 => Float32x4, 6 => Float32x4];
+        let cyl_attrs = wgpu::vertex_attr_array![5 => Float32x4, 6 => Float32x4, 7 => Float32x4];
         let local_attrs = wgpu::vertex_attr_array![5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4, 9 => Float32x4];
         let sprite_attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4];
         let ribbon_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4];
@@ -853,9 +856,9 @@ impl Renderer {
             strip: false,
             cull: true,
         };
-        let shadow_pipe = |label, vs, buffers| PipeDesc {
+        let shadow_pipe = |label, vs, fs, buffers| PipeDesc {
             layout: &shadow_l,
-            fs: None,
+            fs,
             samples: 1,
             depth: Some((true, Less, 2)),
             ..world(label, vs, "", buffers)
@@ -909,10 +912,16 @@ impl Renderer {
                 cull: false,
                 ..world("actor shadow", "vs_actor_shadow", "", &actor_buffers)
             }),
-            shadow_cyl: make(shadow_pipe("shadow cyl", "vs_shadow_cyl", &cyl_buffers)),
+            shadow_cyl: make(shadow_pipe(
+                "shadow cyl",
+                "vs_shadow_cyl",
+                Some("fs_shadow_cyl"),
+                &cyl_buffers,
+            )),
             shadow_local: make(shadow_pipe(
                 "shadow local",
                 "vs_shadow_local",
+                None,
                 &local_buffers,
             )),
             sprite: make(PipeDesc {
@@ -1129,9 +1138,12 @@ impl Renderer {
             stone_a: v4(p.stone_a, p.block_columns),
             stone_b: v4(p.stone_b, p.wetness),
             metal: v4(p.metal, p.rust),
-            accent: v4(p.accent, 0.0),
+            accent: v4(p.accent, p.moon),
             accent2: v4(p.accent2, 0.0),
             player: f.player.to_array(),
+            skin: p.skin.to_array(),
+            cloud_y: p.cloud_y.to_array(),
+            cloud_d: p.cloud_d.to_array(),
         };
         self.queue
             .write_buffer(&self.globals, 0, bytemuck::bytes_of(&g));

@@ -3,6 +3,7 @@
 use crate::config::Progress;
 use crate::engine::audio::Cue;
 use crate::engine::ui::{Align, FontId, Rect, Rgba, UiBatch};
+use crate::ui::lessons::{self, KeyCap, Move};
 use crate::ui::{
     AMBER, CYAN, DIM, GOLD, INK, IRON, MUTED, Menu, PALE_GOLD, PLATE_LOW, PLATE_TOP, PadHint, RED,
     TEXT, UiInput, button, clock, heading, hints, metres, plate, rule,
@@ -322,16 +323,53 @@ pub fn strata_select(
     out
 }
 
+/// Every move the player owns, with the control for the device in hand.
+fn move_list(ui: &mut UiBatch, r: Rect, (list, cap): (&[Move], &KeyCap), e: f32) {
+    const SCALE: f32 = 0.78;
+    plate(ui, r, e);
+    let (cx, c) = (r.x + r.w * 0.5, GOLD.alpha(e));
+    ui.text_shadow(
+        FontId::Title,
+        34.0,
+        5.0,
+        cx,
+        r.y + 74.0,
+        Align::Center,
+        c,
+        "MOVES",
+    );
+    rule(ui, cx, r.y + 98.0, 170.0, e);
+    let pitch = ((r.h - 160.0) / list.len().max(1) as f32).min(50.0);
+    for (i, (name, tokens)) in list.iter().enumerate() {
+        let y = r.y + 148.0 + pitch * i as f32;
+        let c = TEXT.alpha(e);
+        ui.text(FontId::Body, 25.0, 0.5, r.x + 40.0, y, Align::Left, c, name);
+        let w = lessons::measure(ui, tokens, cap, SCALE);
+        lessons::tokens(ui, tokens, cap, (r.x + r.w - 40.0 - w, y), SCALE, e);
+    }
+}
+
 pub fn pause(
     ui: &mut UiBatch,
     m: &mut Menu,
     input: &UiInput,
     stratum: &str,
+    known: (&[Move], &KeyCap),
     dt: f32,
 ) -> Option<Choice> {
+    /// Gap between the two plates, and the width of the move list.
+    const GAP: f32 = 34.0;
+    const LIST: f32 = 540.0;
     let e = m.enter(0);
     ui.rect(Rect::new(0.0, 0.0, ui.width, 1080.0), INK.alpha(0.62 * e));
-    let cx = ui.width * 0.5;
+    // Side by side when the screen is wide enough for both.
+    let both = !known.0.is_empty() && ui.width >= 660.0 + GAP + LIST + 60.0;
+    let shift = if both { (LIST + GAP) * 0.5 } else { 0.0 };
+    let cx = ui.width * 0.5 - shift;
+    if both {
+        let r = Rect::new(cx + 330.0 + GAP, 190.0, LIST, 700.0);
+        move_list(ui, r, known, m.enter(2));
+    }
     plate(ui, Rect::new(cx - 330.0, 190.0, 660.0, 700.0), e);
     heading(ui, cx, 290.0, 58.0, "PAUSED", e);
     let name = stratum.to_uppercase();
@@ -627,11 +665,15 @@ mod tests {
     fn escape_resumes_from_pause() {
         let (mut ui, mut m) = (UiBatch::default(), Menu::default());
         ui.begin(1920, 1080);
-        pause(&mut ui, &mut m, &UiInput::default(), "X", 0.3);
+        let known = lessons::moves(&crate::game::stage::tech_through(5));
+        let cap = |a: crate::engine::input::Action| format!("{a:?}");
+        let known = (known.as_slice(), &cap as &KeyCap);
+        pause(&mut ui, &mut m, &UiInput::default(), "X", known, 0.3);
         let esc = UiInput {
             back: true,
             ..Default::default()
         };
-        assert_eq!(pause(&mut ui, &mut m, &esc, "X", 0.3), Some(Choice::Resume));
+        let out = pause(&mut ui, &mut m, &esc, "X", known, 0.3);
+        assert_eq!(out, Some(Choice::Resume));
     }
 }

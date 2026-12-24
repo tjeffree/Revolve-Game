@@ -6,6 +6,7 @@
 
 pub mod hud;
 pub mod icons;
+pub mod lessons;
 pub mod loading;
 pub mod screens;
 pub mod settings;

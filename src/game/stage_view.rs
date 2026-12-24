@@ -9,16 +9,20 @@ use crate::engine::frame::{
 };
 use crate::engine::mesh::{CylBox, Mat, MeshBuilder, Prim};
 use crate::engine::renderer::StageGeometry;
-use crate::game::architecture::build_tower;
+use crate::game::architecture::{DEEPEST, Site, Wreckage, build_tower};
+use crate::game::feature_view::{self, FeatureMeshes};
 use crate::game::physics::{PLAY_OFFSET, play_radius};
-use crate::game::platforms::{Hazard, HazardKind, Platform, PlatformKind};
+use crate::game::platforms::{Hazard, HazardKind, Look, Platform, PlatformKind, Sweep};
 use crate::game::stage::Stage;
-use crate::math::cylindrical::{CylPos, TowerProfile, radial, tangent};
+use crate::math::cylindrical::{CylAabb, CylPos, TowerProfile, radial, tangent};
 use crate::math::rng::Rng;
+use crate::math::{lerp, smoothstep};
 use glam::{Mat4, Quat, Vec3, Vec4};
 
 /// Outer edge of ledges, measured from the tower wall.
-const LEDGE_DEPTH: f32 = 2.30;
+pub const LEDGE_DEPTH: f32 = 2.30;
+/// The one colour that means "jump up through here", on every stratum.
+const ARROW: Vec3 = Vec3::new(0.42, 1.0, 0.66);
 
 /// Local frame on the tower: x along +theta, y up, z outward.
 pub fn frame_at(theta: f32, pos: Vec3) -> Mat4 {
@@ -39,6 +43,39 @@ pub struct StageView {
     /// Dynamic mesh for each platform, or `None` when it is baked in.
     mesh_of: Vec<Option<usize>>,
     slag_mesh: usize,
+    features: FeatureMeshes,
+    wreckage: Wreckage,
+}
+
+/// How far fixed ledges reach into the wall, wherever it is set back to.
+const ROOT: f32 = -DEEPEST - 0.15;
+
+/// Room that wreckage must leave round anything the player uses.
+fn keep_clear(stage: &Stage) -> Vec<CylAabb> {
+    let c = &stage.course;
+    let mut out: Vec<CylAabb> = c
+        .platforms
+        .iter()
+        .filter(|p| !p.terrace)
+        .map(|p| p.home)
+        .collect();
+    let r = |y: f32| play_radius(&stage.profile, y);
+    out.extend(c.props.iter().map(|p| p.area(r(p.y))));
+    out.extend(
+        stage
+            .hoists
+            .iter()
+            .map(|h| CylAabb::new(h.theta, h.rx / r(h.y), h.y - h.ry, h.y + h.ry)),
+    );
+    let ring = |y0, y1| CylAabb::new(0.0, std::f32::consts::PI, y0, y1);
+    out.extend(stage.drums.iter().map(|d| ring(d.y0, d.y1)));
+    out.extend(c.anchors.iter().map(|a| match a.sweep {
+        Sweep::Astrolabe { .. } => ring(a.y - 1.0, a.y + 2.0),
+        _ => CylAabb::new(a.theta, 1.0 / r(a.y), a.y - 1.0, a.y + 1.0),
+    }));
+    let floors = c.platforms.iter().filter(|p| p.terrace);
+    out.extend(floors.map(|p| ring(p.home.y_min, p.home.y_max + 0.5)));
+    out
 }
 
 /// Build all geometry for a stage. Heavy; runs off the main thread.
@@ -46,26 +83,41 @@ pub fn build(stage: &Stage) -> (StageGeometry, StageView) {
     let mut geo = StageGeometry::default();
     let mut lights = Vec::new();
     let profile = &stage.profile;
-    build_tower(
+    let site = Site {
         profile,
-        stage.height,
-        &stage.def.decor,
-        &stage.palette,
-        stage.seed,
-        &mut geo,
-        &mut lights,
-    );
+        height: stage.height,
+        decor: &stage.def.decor,
+        masonry: &stage.def.masonry,
+        palette: &stage.palette,
+        seed: stage.seed,
+        keep_clear: keep_clear(stage),
+    };
+    let wreckage = build_tower(&site, &mut geo, &mut lights);
+    let features = feature_view::build(stage, &mut geo);
 
     let mut mesh_of = Vec::with_capacity(stage.course.platforms.len());
     for (i, p) in stage.course.platforms.iter().enumerate() {
         let b = &p.home;
         let mut fixed = MeshBuilder::cylindrical();
         rails(&mut fixed, p, profile);
-        if matches!(p.kind, PlatformKind::Static | PlatformKind::Wall) {
+        let fixed_here = matches!(p.kind, PlatformKind::Static | PlatformKind::Wall);
+        if fixed_here && p.spin == 0.0 {
             let start = b.theta - b.half_theta;
-            ledge(&mut fixed, p, start, b.y_max, i as u64, |y| {
-                profile.radius_at(y)
-            });
+            let radius = |y: f32| profile.radius_at(y);
+            let from = fixed.verts.len();
+            ledge(&mut fixed, p, start, p.surface(start), i as u64, radius);
+            if p.rise() != 0.0 {
+                fixed.shear(from, start, b.half_theta * 2.0, p.rise(), radius);
+            }
+            if p.look == Look::Gargoyle {
+                let at = world_at(profile, b.theta, b.y_max, 0.0);
+                let width = b.half_theta * 2.0 * play_radius(profile, b.y_max);
+                let eyes = stage.palette.accent.to_array();
+                let props = &mut geo.props;
+                feature_view::gargoyle(frame_at(b.theta, at), width, eyes, 0.8, &mut |k, i| {
+                    props.push((k, i));
+                });
+            }
             mesh_of.push(None);
         } else {
             // Moving meshes are built around theta 0 / y 0 at a fixed radius
@@ -85,6 +137,10 @@ pub fn build(stage: &Stage) -> (StageGeometry, StageView) {
         hazard_props(&mut geo, h, profile);
     }
     for a in &stage.course.anchors {
+        // Cranes and astrolabes carry theirs on an arm.
+        if a.sweep != Sweep::Fixed {
+            continue;
+        }
         let r = profile.radius_at(a.y);
         let mut m = MeshBuilder::cylindrical();
         for (w, y0, y1, out) in [(0.34, 0.50, 0.80, 1.55), (0.22, -0.9, 0.50, 0.55)] {
@@ -133,6 +189,8 @@ pub fn build(stage: &Stage) -> (StageGeometry, StageView) {
             lights,
             mesh_of,
             slag_mesh,
+            features,
+            wreckage,
         },
     )
 }
@@ -186,10 +244,27 @@ fn ledge(
     radius: impl Fn(f32) -> f32 + Copy,
 ) {
     let span = p.home.half_theta * 2.0;
-    let h = p.home.y_max - p.home.y_min;
+    let h = p.thickness();
     let r = radius(top) + PLAY_OFFSET;
     let ring = p.home.is_full_ring();
     let mut rng = Rng::new(seed ^ 0x1ED6E);
+    let mut plain = |t0: f32, sp, y0: f32, y1: f32, inner, outer, bevel, mat, rgb, glow| {
+        m.cyl_box_at(
+            &CylBox::new(start + t0, sp, top + y0, top + y1, inner, outer)
+                .bevel(bevel)
+                .mats(mat, mat)
+                .color(rgb, glow),
+            radius,
+        );
+    };
+    if feature_view::ledge(p, (span, h, r), &mut rng, &mut plain) {
+        if p.look != Look::Gargoyle {
+            arrows(m, (start, span), top - h, r, radius);
+        } else {
+            arrows(m, (start, span), top - h - 1.5, r, radius);
+        }
+        return;
+    }
     let mut add = |t0: f32,
                    sp: f32,
                    y0: f32,
@@ -212,12 +287,62 @@ fn ledge(
     let iron = (Mat::Iron, Mat::Iron);
     let brass = (Mat::Brass, Mat::Brass);
     let lamp = (Mat::Emissive, Mat::Emissive);
+    let grating = (Mat::Grating, Mat::Grating);
     let pale = [1.45; 3];
-    let d = LEDGE_DEPTH;
+    let d = LEDGE_DEPTH + p.jut;
 
     match p.kind {
+        // A grate: thin rims around a deck and front you can see through.
+        PlatformKind::Static if !p.solid => {
+            add(
+                0.0,
+                span,
+                -h,
+                -0.10,
+                d - 0.10,
+                d,
+                0.0,
+                grating,
+                [2.0; 3],
+                0.0,
+            );
+            add(
+                0.0,
+                span,
+                -0.10,
+                0.0,
+                0.0,
+                d - 0.02,
+                0.0,
+                grating,
+                [2.2; 3],
+                0.0,
+            );
+            for (y0, y1, rgb) in [(-0.12, 0.02, 2.5), (-h - 0.05, -h + 0.05, 1.7)] {
+                add(
+                    0.0,
+                    span,
+                    y0,
+                    y1,
+                    d - 0.12,
+                    d + 0.06,
+                    0.03,
+                    iron,
+                    [rgb; 3],
+                    0.0,
+                );
+            }
+            if !ring {
+                let n = ((span * r) / 1.7).round().max(1.0) as u32;
+                let w = 0.10 / r;
+                for i in 0..=n {
+                    let t = (span - w) * i as f32 / n as f32;
+                    add(t, w, -h, 0.0, 0.0, d + 0.04, 0.03, iron, [1.7; 3], 0.0);
+                }
+            }
+        }
         PlatformKind::Static => {
-            add(0.0, span, -h, 0.0, -0.3, d, 0.10, stone, pale, 0.0);
+            add(0.0, span, -h, 0.0, ROOT, d, 0.10, stone, pale, 0.0);
             // Iron lip: the bright line players aim their jumps at.
             add(
                 0.0,
@@ -299,7 +424,46 @@ fn ledge(
             }
         }
         PlatformKind::Slide { .. } | PlatformKind::Lift { .. } => {
-            add(0.0, span, -h, 0.0, 0.1, d, 0.10, iron, [1.7; 3], 0.0);
+            add(
+                0.0,
+                span,
+                -h,
+                -0.10,
+                d - 0.12,
+                d,
+                0.0,
+                grating,
+                [2.0; 3],
+                0.0,
+            );
+            add(
+                0.0,
+                span,
+                -0.12,
+                0.0,
+                0.1,
+                d - 0.02,
+                0.0,
+                grating,
+                [2.2; 3],
+                0.0,
+            );
+            add(
+                0.0,
+                span,
+                -h - 0.04,
+                -h + 0.06,
+                d - 0.12,
+                d + 0.05,
+                0.03,
+                iron,
+                [1.7; 3],
+                0.0,
+            );
+            let w = 0.42 / r;
+            for t in [0.0, span - w] {
+                add(t, w, -h, 0.0, 0.1, d + 0.02, 0.05, iron, [1.7; 3], 0.0);
+            }
             add(
                 0.0,
                 span,
@@ -354,12 +518,36 @@ fn ledge(
             add(
                 0.0,
                 span,
-                -h,
+                -0.14,
                 0.0,
                 0.25,
                 d,
-                0.08,
+                0.04,
                 (Mat::Brass, Mat::Iron),
+                [1.4; 3],
+                0.0,
+            );
+            add(
+                0.0,
+                span,
+                -h,
+                -0.12,
+                d - 0.12,
+                d,
+                0.0,
+                grating,
+                [2.0, 1.5, 0.9],
+                0.0,
+            );
+            add(
+                0.0,
+                span,
+                -h - 0.02,
+                -h + 0.08,
+                0.25,
+                d + 0.02,
+                0.03,
+                brass,
                 [1.3; 3],
                 0.0,
             );
@@ -382,16 +570,30 @@ fn ledge(
             }
         }
         PlatformKind::Belt { .. } => {
+            let belt = (Mat::Belt, Mat::Belt);
+            add(0.0, span, -0.17, 0.0, 0.1, d, 0.05, belt, [1.0; 3], 0.0);
             add(
                 0.0,
                 span,
                 -h,
-                0.0,
+                -h + 0.13,
                 0.1,
-                d,
-                0.08,
-                (Mat::Belt, Mat::Belt),
+                d - 0.05,
+                0.04,
+                belt,
                 [1.0; 3],
+                0.0,
+            );
+            add(
+                0.0,
+                span,
+                -h + 0.1,
+                -0.15,
+                d - 0.2,
+                d - 0.1,
+                0.0,
+                grating,
+                [1.6; 3],
                 0.0,
             );
             let w = 0.20 / r;
@@ -411,17 +613,19 @@ fn ledge(
             }
         }
         PlatformKind::Phase { .. } => {
+            let ward = (Mat::Phase, Mat::Phase);
+            add(0.0, span, -0.16, 0.0, 0.2, d, 0.04, ward, [1.0; 3], 0.0);
             add(
                 0.0,
                 span,
                 -h,
-                0.0,
-                0.2,
+                -0.14,
+                d - 0.1,
                 d,
-                0.08,
-                (Mat::Phase, Mat::Phase),
-                [1.0; 3],
                 0.0,
+                grating,
+                [0.5, 0.9, 1.1],
+                0.10,
             );
             add(
                 0.0,
@@ -436,7 +640,31 @@ fn ledge(
                 2.6,
             );
         }
+        _ => add(0.0, span, -h, 0.0, 0.0, d, 0.06, brass, [1.5; 3], 0.0),
     }
+    if !p.solid {
+        arrows(m, (start, span), top - h, r, radius);
+    }
+}
+
+/// The sign for "jump up through here", hung below a ledge's front edge.
+fn arrows(
+    m: &mut MeshBuilder,
+    (start, span): (f32, f32),
+    under: f32,
+    r: f32,
+    radius: impl Fn(f32) -> f32,
+) {
+    let n = (span * r / 0.95).round().max(1.0);
+    m.cyl_panel(
+        (start, span),
+        (under - 1.10, under - 0.04),
+        LEDGE_DEPTH - 0.04,
+        n,
+        [ARROW.x, ARROW.y, ARROW.z, 1.0],
+        Mat::Arrows,
+        radius,
+    );
 }
 
 fn hazard_props(geo: &mut StageGeometry, h: &Hazard, profile: &TowerProfile) {
@@ -577,6 +805,10 @@ impl StageView {
 
         let mut draws = Vec::new();
         let mut lights = Vec::new();
+        let mut statues = Vec::new();
+        // On the dark face the tower's own fires do all the work.
+        let moon = stage.def.sky.moonlight(out.cam_theta);
+        let fires = lerp(1.35, 0.85, moon);
         for (p, mesh) in course.platforms.iter().zip(&self.mesh_of) {
             let Some(mesh) = *mesh else { continue };
             let y = p.aabb.y_max - p.dy * (1.0 - alpha);
@@ -584,24 +816,65 @@ impl StageView {
                 continue;
             }
             let theta = p.aabb.theta - p.dtheta * (1.0 - alpha);
+            // Bricks shudder before they slide away, as cracked stone does.
+            let going = matches!(p.kind, PlatformKind::Piston { .. }) && p.firm_for(t) < 0.6;
             let stress = p.stress();
-            let tremble = stress * 0.05 * (time * 70.0 + p.home.theta * 9.0).sin();
+            let shake = if going { 0.7 } else { stress };
+            let tremble = shake * 0.05 * (time * 70.0 + p.home.theta * 9.0).sin();
             let phase = match p.kind {
                 PlatformKind::Belt { speed } => speed,
+                PlatformKind::Shard { .. } | PlatformKind::Slab => 0.25,
                 _ => stress,
             };
+            let seen = p.visibility(t);
+            let folded = p.kind == PlatformKind::Bridge && p.down < 1.0;
+            if seen < 0.02 || folded {
+                continue;
+            }
+            // Beams swing about their middle; everything else is level.
+            let level = p.home.y_max;
+            let (y, climb) = if p.rise() == 0.0 {
+                (y, 0.0)
+            } else {
+                (level, p.rise() / (2.0 * p.home.half_theta))
+            };
+            // Loose masonry does not follow the wall as it falls.
+            let bulge = if p.is_falling() {
+                0.0
+            } else {
+                profile.radius_at(y) - profile.radius_at(level)
+            };
+            let inward = (1.0 - p.extension(t)) * (LEDGE_DEPTH + 0.2);
+            let heat = p.charge * 0.35 + 0.30 * smoothstep(0.0, 1.0, p.still.min(1.0));
+            let sag = if p.is_falling() { 0.0 } else { stress * 0.12 };
             draws.push(CylDraw {
                 mesh,
                 inst: CylInstance {
-                    offset: [
-                        theta + tremble / 14.0,
-                        y - stress * 0.12,
-                        profile.radius_at(y) - profile.radius_at(p.home.y_max),
-                        phase,
-                    ],
-                    tint: [1.0, 1.0, 1.0, p.visibility(t)],
+                    offset: [theta + tremble / 14.0, y - sag, bulge - inward, phase],
+                    tint: [1.0, 1.0, 1.0, seen],
+                    warp: [climb, heat * 0.4, 0.0, 0.0],
                 },
             });
+            if p.look == Look::Gargoyle {
+                statues.push((p, y - sag, tremble / 14.0));
+            }
+            let warn = p.brick_warning(t);
+            if warn > 0.0 {
+                // The seam round a brick lights up just before it moves.
+                let r = play_radius(profile, y);
+                for s in [-1.0, 1.0] {
+                    let edge = theta + s * (p.home.half_theta + 0.1 / r);
+                    let pos = world_at(profile, edge, y - 0.25, 0.35);
+                    let c = palette.accent * warn * 1.4;
+                    out.sprites
+                        .push(Sprite::new(SpriteKind::Glow, pos, 0.55, c.extend(0.0)));
+                }
+            }
+            if p.since_burst < 0.5 {
+                let k = 1.0 - p.since_burst * 2.0;
+                let pos = world_at(profile, theta, y + 0.3, PLAY_OFFSET);
+                lights.push((pos, 7.0, palette.accent * 9.0 * k));
+            }
             if matches!(p.kind, PlatformKind::Phase { .. }) && p.is_solid(t) {
                 let pos = world_at(profile, theta, y - 0.6, LEDGE_DEPTH + 0.4);
                 lights.push((pos, 4.5, palette.accent2 * 0.8));
@@ -612,9 +885,15 @@ impl StageView {
             inst: CylInstance {
                 offset: [time * 0.01, rising_y, 0.0, 0.0],
                 tint: [1.0; 4],
+                warp: [0.0; 4],
             },
         });
         out.cyl.extend(draws);
+        for (p, y, tremble) in statues {
+            feature_view::draw_statue(stage, p, y, tremble, out);
+        }
+        feature_view::draw(&self.features, stage, time, out, &mut lights);
+        self.draw_wreckage(stage, time, out, &mut lights);
 
         for h in course.hazards.iter().filter(|h| near(h.aabb.y_min, 3.0)) {
             draw_hazard(h, stage, time, out);
@@ -679,7 +958,7 @@ impl StageView {
             lights.push((
                 base + radial(*theta) * 0.7 + Vec3::Y * 0.3,
                 8.5,
-                hot * 3.6 * flick,
+                hot * 3.6 * flick * fires,
             ));
         }
         // The gate ward.
@@ -697,11 +976,73 @@ impl StageView {
         for (pos, radius, color) in lights {
             out.light(pos, radius, color);
         }
-        out.lights.extend(
-            self.lights
-                .iter()
-                .filter(|l| (l.pos.y - out.cam_y).abs() < 26.0),
-        );
+        let glow = self.lights.iter().map(|l| PointLight {
+            color: l.color * fires,
+            ..*l
+        });
+        let y = out.cam_y;
+        out.lights
+            .extend(glow.filter(|l| (l.pos.y - y).abs() < 26.0));
+    }
+
+    /// Steam from severed conduits, chains off old harpoons, dying reactors.
+    fn draw_wreckage(
+        &self,
+        stage: &Stage,
+        time: f32,
+        out: &mut FrameData,
+        lights: &mut Vec<(Vec3, f32, Vec3)>,
+    ) {
+        let cam = (out.cam_y, radial(out.cam_theta));
+        let seen = |p: &Vec3| (p.y - cam.0).abs() < 15.0 && p.dot(cam.1) > 0.0;
+        for (i, (mouth, theta)) in self.wreckage.vents.iter().enumerate() {
+            if !seen(mouth) {
+                continue;
+            }
+            // Coughs rather than blows.
+            let gust = 0.55 + 0.45 * (time * 0.8 + i as f32 * 2.0).sin();
+            for k in 0..7 {
+                let f = (k as f32 / 7.0 + time * 0.55).fract();
+                let drift = radial(*theta) * f * 0.7 + tangent(*theta) * f * f * 1.4;
+                let a = 0.26 * gust * (1.0 - f) * smoothstep(0.0, 0.12, f);
+                let c = Vec3::splat(0.42).lerp(stage.palette.accent, 0.18 * (1.0 - f));
+                out.sprites.push(Sprite::new(
+                    SpriteKind::Smoke,
+                    *mouth + drift + Vec3::Y * f * 1.9,
+                    0.20 + f * 0.6,
+                    (c * a).extend(a),
+                ));
+            }
+        }
+        let iron = Vec4::new(0.07, 0.063, 0.057, 1.0);
+        for (i, (top, len)) in self.wreckage.chains.iter().enumerate() {
+            if !seen(top) {
+                continue;
+            }
+            let side = tangent(out.cam_theta) * (time * 0.7 + i as f32).sin() * 0.10;
+            let point = |k: u32| {
+                let f = k as f32 / 6.0;
+                *top - Vec3::Y * len * f + side * f * f * *len
+            };
+            for k in 0..6 {
+                out.beam(RibbonKind::Chain, point(k), point(k + 1), 0.07, iron);
+            }
+        }
+        for (i, heart) in self.wreckage.husks.iter().enumerate() {
+            if !seen(heart) {
+                continue;
+            }
+            let n = time * 2.3 + i as f32 * 1.9;
+            let k = (0.4 + 0.3 * n.sin() + 0.3 * (n * 3.7).sin()).max(0.05);
+            let c = stage.palette.abyss * k;
+            out.sprites.push(Sprite::new(
+                SpriteKind::Glow,
+                *heart,
+                1.1,
+                (c * 0.6).extend(0.0),
+            ));
+            lights.push((*heart + radial(out.cam_theta) * 0.4, 4.5, c * 2.4));
+        }
     }
 }
 

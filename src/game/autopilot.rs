@@ -9,8 +9,9 @@
 
 use crate::engine::timestep::SIM_DT;
 use crate::game::physics::play_radius;
-use crate::game::platforms::Course;
+use crate::game::platforms::{Anchor, Course, PlatformKind, Sweep};
 use crate::game::player::{Intent, MoveEvent, Player, RUN_SPEED, Tech, TechSet};
+use crate::game::props::{Prop, PropKind};
 use crate::game::stage::Stage;
 use crate::game::world::World;
 use crate::math::cylindrical::{TowerProfile, delta_theta};
@@ -18,6 +19,10 @@ use crate::math::rng::Rng;
 
 /// Plans tried per hop before declaring it impossible.
 const ATTEMPTS: u32 = 220;
+/// A timed ledge must have this long left in it to be worth landing on.
+const FOOTING: f32 = 0.75;
+/// Fresh starts allowed, from a hop or two further down, at any one place.
+const SETBACKS: usize = 5;
 /// Longest a single hop may take, in simulation steps.
 const HOP_STEPS: u32 = 720;
 
@@ -26,6 +31,8 @@ enum Mode {
     Leap,
     WallClimb,
     Grapple,
+    /// Make use of the prop at this index on the way.
+    Via(usize),
 }
 
 /// Parameters of one closed-loop hop.
@@ -51,24 +58,18 @@ pub struct Plan {
 }
 
 impl Plan {
-    fn random(
-        rng: &mut Rng,
-        attempt: u32,
-        tech: &TechSet,
-        grapple_near: bool,
-        walls: bool,
-    ) -> Self {
-        let mode = match attempt % 3 {
-            0 if walls => Mode::WallClimb,
-            1 if grapple_near && tech.has(Tech::Grapple) => Mode::Grapple,
-            _ => Mode::Leap,
-        };
+    /// A patient bot tries every moment equally; otherwise it goes at once if
+    /// it can.
+    fn random(rng: &mut Rng, attempt: u32, modes: &[Mode], patient: bool) -> Self {
+        let mode = modes[attempt as usize % modes.len()];
         Self {
             mode,
-            delay: if attempt < 6 {
+            delay: if attempt < 6 && !patient {
                 0.0
+            } else if rng.chance(0.4) && !patient {
+                rng.range(0.0, 0.5)
             } else {
-                rng.range(0.0, 3.2)
+                rng.range(0.0, 3.6)
             },
             stand: rng.range(-0.75, 0.75),
             launch: if rng.chance(0.6) {
@@ -102,6 +103,17 @@ pub struct Pilot {
     airborne: bool,
     let_go: bool,
     side: f32,
+    /// Finished with the prop named by the plan.
+    used: bool,
+    was: (f32, f32),
+}
+
+/// The player's position relative to a prop, in metres.
+fn offset_to(p: &Player, q: &Prop, r: f32) -> (f32, f32) {
+    (
+        delta_theta(p.body.theta, q.theta) * r,
+        q.y - p.body.centre_y(),
+    )
 }
 
 impl Pilot {
@@ -112,6 +124,102 @@ impl Pilot {
             airborne: false,
             let_go: false,
             side: plan.side,
+            used: false,
+            was: (0.0, 0.0),
+        }
+    }
+
+    /// Steering for the prop a plan goes through, until it is done with.
+    fn via(
+        &mut self,
+        i: usize,
+        p: &Player,
+        course: &Course,
+        r: f32,
+        toward: f32,
+        below: f32,
+    ) -> Option<Intent> {
+        let q = &course.props[i];
+        let (px, py) = offset_to(p, q, r);
+        let grounded = p.ground.is_some();
+        let mut out = Intent {
+            x: if px.abs() < 0.25 { 0.0 } else { px.signum() },
+            jump_held: !grounded && p.body.vy > -1.0,
+            ..Default::default()
+        };
+        match q.kind {
+            PropKind::Door { .. } => {
+                if p.crypt.is_some() {
+                    self.used = true;
+                } else if grounded {
+                    out.interact_pressed = px.abs() < 0.5;
+                }
+                Some(out)
+            }
+            PropKind::Window { .. } => {
+                let jumped = delta_theta(self.was.0, p.body.theta).abs() * r > 2.0;
+                if jumped && self.clock > 0.1 {
+                    self.used = true;
+                    return None;
+                }
+                let level = py.abs() < 1.6;
+                out.dash_pressed = level && px.abs() < 3.6;
+                if !level && py > 0.0 && grounded && px.abs() < 4.0 {
+                    (out.jump_pressed, out.jump_held) = (true, true);
+                }
+                Some(out)
+            }
+            PropKind::Plume { .. } => {
+                if grounded {
+                    (out.jump_pressed, out.jump_held) = (px.abs() < 3.4, true);
+                } else if below < -0.5 {
+                    self.used = true;
+                    return None;
+                }
+                Some(out)
+            }
+            PropKind::Chain { .. } => {
+                if grounded {
+                    return None;
+                }
+                out.x = toward;
+                let mut me = p.body.aabb(r);
+                me.half_theta *= 0.8;
+                let on = course.touching(
+                    &me,
+                    |_| r,
+                    |c| matches!(c.kind, PropKind::Chain { .. }) && c.since > 0.3,
+                );
+                if on.is_some() && p.body.vy < 2.0 {
+                    (out.jump_pressed, out.jump_held) = (true, true);
+                    return Some(out);
+                }
+                None
+            }
+            PropKind::Pylon => {
+                // The next one up that has not just been used.
+                let next = course
+                    .props
+                    .iter()
+                    .filter(|q| q.kind == PropKind::Pylon && q.since > 1.5)
+                    .map(|q| offset_to(p, q, r))
+                    .filter(|(dx, dy)| *dy > 0.3 && dx.hypot(*dy) < 9.0)
+                    .min_by(|a, b| a.1.total_cmp(&b.1));
+                let (px, py) = next?;
+                out.x = if px.abs() < 0.3 { 0.0 } else { px.signum() };
+                if grounded {
+                    (out.jump_pressed, out.jump_held) = (px.abs() < 2.6, true);
+                } else if px.hypot(py) < 4.2 && p.body.vy < 6.0 && !p.is_dashing() {
+                    out.dash_pressed = p.dash_charges > 0;
+                    let slant = px.abs() > py * 0.45;
+                    (out.x, out.y) = (if slant { px.signum() } else { 0.0 }, 1.0);
+                    if p.dash_charges == 0 && p.can_double_jump() {
+                        (out.jump_pressed, out.jump_held) = (true, true);
+                    }
+                }
+                Some(out)
+            }
+            _ => None,
         }
     }
 
@@ -128,28 +236,68 @@ impl Pilot {
         let plan = self.plan;
         let mut out = Intent::default();
         // Nearest acceptable platform.
-        let Some(t) = targets
+        let Some(goal) = targets
             .iter()
-            .map(|i| &course.platforms[*i as usize].aabb)
+            .map(|i| &course.platforms[*i as usize])
             .min_by(|a, b| {
                 let d = |x: f32| delta_theta(p.body.theta, x).abs();
-                d(a.theta).total_cmp(&d(b.theta))
+                d(a.aabb.theta).total_cmp(&d(b.aabb.theta))
             })
         else {
             return out;
         };
+        let t = &goal.aabb;
         let ring = t.is_full_ring();
         let half = t.half_theta * r;
         let dx = if ring {
             0.0
+        } else if goal.is_stable() && goal.rise() != 0.0 && p.ground.is_some() {
+            // Get onto a ramp at its nearer end, unless that is out of reach.
+            let c = delta_theta(p.body.theta, t.theta) * r;
+            let end = |s: f32| c + s * (half - 1.2 - plan.aim.abs());
+            let near = if c > 0.0 { -1.0 } else { 1.0 };
+            let up = goal.surface(t.theta + near * t.half_theta) - p.body.y;
+            end(if up < 2.8 { near } else { -near })
         } else {
             delta_theta(p.body.theta, t.theta) * r + plan.aim * half
         };
-        let below = t.y_max - p.body.y;
+        let below = goal.surface(p.body.theta) - p.body.y;
         let toward = if dx.abs() < 0.22 { 0.0 } else { dx.signum() };
 
+        if let Mode::Via(i) = plan.mode
+            && !self.used
+            && (p.ground.is_none() || self.clock >= plan.delay)
+        {
+            let step = self.via(i, p, course, r, toward, below);
+            self.was = (p.body.theta, p.body.y);
+            if let Some(i) = step {
+                return i;
+            }
+        }
+
         if let Some(g) = p.ground {
-            let here = &course.platforms[g as usize].aabb;
+            let here = &course.platforms[g as usize];
+            let floor = here.terrace;
+            match here.kind {
+                // Stand still and let the boiler do the work.
+                PlatformKind::Hatch { .. } if below > 3.0 => {
+                    let off = delta_theta(p.body.theta, here.aabb.theta) * r;
+                    out.x = (off * 1.5).clamp(-1.0, 1.0);
+                    return out;
+                }
+                // Hop straight up at one end and come down hard on it.
+                PlatformKind::Tilt { sprung: true, .. } if below > 3.4 => {
+                    let end = here.aabb.theta + here.aabb.half_theta * 0.72 * plan.side;
+                    let off = delta_theta(p.body.theta, end) * r;
+                    if off.abs() > 0.4 {
+                        out.x = off.signum();
+                    } else {
+                        (out.jump_pressed, out.jump_held) = (p.body.vx.abs() < 1.0, true);
+                    }
+                    return out;
+                }
+                _ => {}
+            }
             if self.clock < plan.delay {
                 // Wait at the chosen spot, resisting conveyors.
                 let belt = course
@@ -158,20 +306,41 @@ impl Pilot {
                     .find(|s| s.id == g)
                     .map_or(0.0, |s| s.belt);
                 out.x = -(belt / RUN_SPEED);
-                if !here.is_full_ring() {
-                    let spot = here.theta + here.half_theta * plan.stand;
+                if !floor {
+                    let spot = here.aabb.theta + here.aabb.half_theta * plan.stand;
                     let off = delta_theta(p.body.theta, spot) * r;
                     out.x = (out.x + off * 1.2).clamp(-1.0, 1.0);
                 }
                 return out;
             }
-            let edge = if here.is_full_ring() {
+            let level = |a: &Anchor| (0.0..12.0).contains(&(a.y - p.body.y));
+            if plan.mode == Mode::Grapple
+                && course
+                    .anchors
+                    .iter()
+                    .any(|a| a.sweep != Sweep::Fixed && level(a))
+            {
+                // A moving arm lifts us straight off the ledge: wait for it.
+                let near = p.best_anchor(course, profile, &out);
+                out.grapple_held = near.is_some_and(|a| course.anchors[a].sweep != Sweep::Fixed);
+                out.x = if out.grapple_held { toward } else { 0.0 };
+                return out;
+            }
+            let edge = if floor {
                 f32::MAX
             } else {
-                let to_edge = here.half_theta - delta_theta(here.theta, p.body.theta) * dx.signum();
-                to_edge * r
+                let off = delta_theta(here.aabb.theta, p.body.theta) * dx.signum();
+                (here.aabb.half_theta - off) * r
             };
-            let to_target_edge = (dx.abs() - half).max(0.0);
+            // Standing underneath stone: step out from under it first.
+            let centre = delta_theta(p.body.theta, t.theta) * r;
+            if goal.solid && below > 0.5 && centre.abs() < half + 0.9 {
+                out.x = if centre > 0.0 { -1.0 } else { 1.0 };
+                return out;
+            }
+            // `dx` is measured to the near end of a ramp, not to its middle.
+            let grab = if goal.rise() == 0.0 { half } else { 0.6 };
+            let to_target_edge = (dx.abs() - grab).max(0.0);
             if plan.mode == Mode::WallClimb {
                 // Line up under the middle of the shaft before jumping.
                 let dx = delta_theta(p.body.theta, t.theta) * r;
@@ -182,12 +351,14 @@ impl Pilot {
             }
             out.x = toward;
             // Jump when under/near the target, or at the lip of our ledge.
-            let reach = if here.is_full_ring() {
-                1.5 + plan.launch * 2.0
+            let reach = if floor { 1.5 + plan.launch * 2.0 } else { 0.4 };
+            // Racing down a buttress: take every metre of it.
+            let lip = if p.coasting {
+                plan.launch.min(0.8)
             } else {
-                0.4
+                plan.launch
             };
-            if edge < plan.launch || to_target_edge < reach {
+            if edge < lip || (to_target_edge < reach && !p.coasting) {
                 out.jump_pressed = true;
                 out.jump_held = true;
             }
@@ -198,6 +369,7 @@ impl Pilot {
         self.airborne = true;
         out.jump_held = p.body.vy > -1.0;
         out.x = toward;
+        // Thrown straight up by a beam: get above the target before crossing.
         if plan.mode == Mode::WallClimb && below > 0.4 {
             if p.wall != 0 {
                 out.x = p.wall as f32;
@@ -211,9 +383,14 @@ impl Pilot {
         if plan.mode == Mode::Grapple && !self.let_go {
             if let Some(s) = p.swing {
                 let a = course.anchors[s.anchor];
-                let past = -delta_theta(p.body.theta, a.theta) * r * dx.signum();
                 out.x = dx.signum();
-                out.grapple_held = past < plan.release;
+                out.grapple_held = if a.sweep == Sweep::Fixed {
+                    let past = -delta_theta(p.body.theta, a.theta) * r * dx.signum();
+                    past < plan.release
+                } else {
+                    // Ride it until the far side is within a leap.
+                    dx.abs() > 1.5 + plan.release * 1.4
+                };
                 self.let_go = !out.grapple_held;
                 return out;
             }
@@ -247,19 +424,72 @@ pub fn find_plan(
     tech: &TechSet,
     targets: &[u32],
     rng: &mut Rng,
+    patient: bool,
 ) -> Option<Plan> {
+    let r = play_radius(profile, player.body.y);
+    // Still a walk away along the floor: don't waste a search on it.
+    let on_floor = player
+        .ground
+        .is_some_and(|g| course.platforms[g as usize].terrace);
+    let nearest = targets
+        .iter()
+        .map(|i| &course.platforms[*i as usize].aabb)
+        .map(|t| (delta_theta(player.body.theta, t.theta).abs() - t.half_theta) * r)
+        .fold(f32::MAX, f32::min);
+    if on_floor && nearest > 11.0 {
+        return None;
+    }
+    let modes = modes_from(player, course, r, tech);
+    let attempts = ATTEMPTS + 60 * (modes.len() as u32 - 1);
+    (0..attempts)
+        .map(|a| Plan::random(rng, a, &modes, patient))
+        .find(|plan| simulate(*plan, player, course, profile, tech, targets).is_some())
+}
+
+/// Every way of moving on that the surroundings offer.
+fn modes_from(player: &Player, course: &Course, r: f32, tech: &TechSet) -> Vec<Mode> {
     let near = |t: f32, y: f32| {
-        let r = play_radius(profile, player.body.y);
         delta_theta(player.body.theta, t).abs() * r < 16.0 && (y - player.body.y).abs() < 14.0
     };
-    let grapple = course.anchors.iter().any(|a| near(a.theta, a.y));
+    let mut modes = vec![Mode::Leap];
     let walls = course
         .platforms
         .iter()
         .any(|p| p.is_wall() && near(p.aabb.theta, p.aabb.y_min));
-    (0..ATTEMPTS)
-        .map(|a| Plan::random(rng, a, tech, grapple, walls))
-        .find(|plan| simulate(*plan, player, course, profile, tech, targets).is_some())
+    if walls {
+        modes.push(Mode::WallClimb);
+    }
+    let level = |y: f32| (y - player.body.y).abs() < 14.0;
+    let hook = |a: &Anchor| near(a.theta, a.y) || (a.sweep != Sweep::Fixed && level(a.y));
+    if tech.has(Tech::Grapple) && course.anchors.iter().any(hook) {
+        modes.push(Mode::Grapple);
+    }
+    // The closest useful prop of each kind.
+    let mut seen: Vec<std::mem::Discriminant<PropKind>> = Vec::new();
+    let mut props: Vec<(f32, usize)> = course
+        .props
+        .iter()
+        .enumerate()
+        .map(|(i, q)| (offset_to(player, q, r), i))
+        .filter(|((dx, dy), _)| dx.abs() < 13.0 && (-3.0..9.0).contains(dy))
+        .map(|((dx, dy), i)| (dx.hypot(dy), i))
+        .collect();
+    props.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (_, i) in props {
+        let kind = course.props[i].kind;
+        let useful = match kind {
+            PropKind::Door { .. } | PropKind::Plume { .. } | PropKind::Chain { .. } => true,
+            PropKind::Window { .. } => tech.has(Tech::Dash),
+            PropKind::Pylon => tech.has(Tech::EightWayDash),
+            _ => false,
+        };
+        let d = std::mem::discriminant(&kind);
+        if useful && !seen.contains(&d) {
+            seen.push(d);
+            modes.push(Mode::Via(i));
+        }
+    }
+    modes
 }
 
 /// Not inside the footprint of any hazard, dormant or not.
@@ -279,28 +509,46 @@ fn simulate(
     targets: &[u32],
 ) -> Option<(Player, Course)> {
     let mut p = player.clone();
-    let mut c = course.clone();
+    let mut c = course.near(p.body.y);
     let mut pilot = Pilot::new(plan);
     let mut events: Vec<MoveEvent> = Vec::new();
     let start_y = p.body.y;
-    let floor = start_y - 3.0;
+    // A buttress may run a long way down before the leap at its foot.
+    let from = p.ground;
+    let dip = from.map_or(0.0, |g| {
+        let g = &c.platforms[g as usize];
+        start_y - g.surface(p.body.theta).min(g.aabb.y_max - g.rise().abs())
+    });
+    let floor = start_y - 3.0 - dip;
     let goal = targets
         .first()
         .and_then(|t| c.platforms[*t as usize].route)
         .or(Some(u32::MAX));
-    for _ in 0..HOP_STEPS {
+    // Riding an arm right round the tower takes a while.
+    let waits = plan.mode == Mode::Grapple
+        && c.anchors
+            .iter()
+            .any(|a| matches!(a.sweep, Sweep::Astrolabe { .. }));
+    for _ in 0..HOP_STEPS * if waits { 2 } else { 1 } {
         c.step(SIM_DT);
         let i = pilot.intent(&p, &c, profile, tech, targets);
         events.clear();
         p.step(&i, &c, profile, tech, SIM_DT, &mut events);
+        for e in &events {
+            c.react(*e, &p.body, play_radius(profile, p.body.y));
+        }
         if let Some(g) = p.ground {
-            c.press(g);
+            c.press(g, p.body.theta, p.impact);
             // Overshooting onto a later step of the route is a bonus.
             if targets.contains(&g) || c.platforms[g as usize].route > goal {
-                return safe_to_stand(&p, &c, profile).then_some((p, c));
+                c.widen();
+                // Nobody sensible hops onto a brick that is about to go.
+                let lasts = c.platforms[g as usize].firm_for(c.time) > FOOTING;
+                let good = lasts && safe_to_stand(&p, &c, profile);
+                return good.then_some((p, c));
             }
             // Touching down on the way up is fine; losing ground is not.
-            if p.body.y < start_y - 2.0 {
+            if p.body.y < start_y - 2.0 && Some(g) != from {
                 return None;
             }
         }
@@ -322,16 +570,56 @@ pub fn verify(stage: &Stage, tech: &TechSet, progress: &dyn Fn(f32)) -> Result<(
     player.ground = route[0].first().copied();
     player.refill(tech);
     let mut i = 1;
+    // Where each hop so far began. Arriving on a timed ledge at a bad moment
+    // is not a dead end: a player drops back and tries again, and so does this.
+    let mut past: Vec<(usize, Player, Course)> = Vec::new();
+    let (mut worst, mut setbacks) = (0, 0);
     while let Some(targets) = route.get(i) {
         // From a terrace, start beneath the first ledge like a player would.
         if let Some(g) = player.ground
-            && course.platforms[g as usize].home.is_full_ring()
+            && course.platforms[g as usize].terrace
         {
-            player.body.theta = course.platforms[targets[0] as usize].home.theta;
+            let first = &course.platforms[targets[0] as usize];
+            // Stone has to be approached from beside it.
+            let r = play_radius(&stage.profile, player.body.y);
+            let aside = if first.solid {
+                1.6 / r + first.home.half_theta
+            } else {
+                0.0
+            };
+            player.body.theta = first.home.theta - aside;
         }
-        let plan = find_plan(&player, &course, &stage.profile, tech, targets, &mut rng).ok_or(i)?;
-        (player, course) =
-            simulate(plan, &player, &course, &stage.profile, tech, targets).ok_or(i)?;
+        let found = find_plan(
+            &player,
+            &course,
+            &stage.profile,
+            tech,
+            targets,
+            &mut rng,
+            setbacks > 0,
+        )
+        .and_then(|plan| simulate(plan, &player, &course, &stage.profile, tech, targets));
+        let Some(after) = found else {
+            setbacks += 1;
+            if i > worst {
+                (worst, setbacks) = (i, 1);
+            }
+            // One hop back, then two if that keeps failing.
+            let back = 1 + setbacks / 3;
+            if setbacks > SETBACKS || past.len() < back {
+                return Err(worst);
+            }
+            past.truncate(past.len() - back + 1);
+            if let Some(p) = past.pop() {
+                (i, player, course) = p;
+            }
+            continue;
+        };
+        past.push((i, player, course));
+        if past.len() > 4 {
+            past.remove(0);
+        }
+        (player, course) = after;
         progress(i as f32 / (route.len() - 1) as f32);
         // Continue from wherever we landed, which may have skipped a step.
         let landed = player
@@ -408,7 +696,7 @@ impl Autopilot {
     ) -> Intent {
         self.timer += SIM_DT;
         self.retry -= SIM_DT;
-        let stale = self.timer > 5.0;
+        let stale = self.timer > 7.0 && p.crypt.is_none();
         let lost = self.pilot.is_none() && self.retry <= 0.0;
         if let Some(g) = p.ground
             && p.stun == 0.0
@@ -427,8 +715,16 @@ impl Autopilot {
             self.targets = route.get(next).cloned().unwrap_or_default();
             self.planned_from = Some(g);
             self.timer = 0.0;
-            self.pilot =
-                find_plan(p, course, profile, tech, &self.targets, &mut self.rng).map(Pilot::new);
+            self.pilot = find_plan(
+                p,
+                course,
+                profile,
+                tech,
+                &self.targets,
+                &mut self.rng,
+                false,
+            )
+            .map(Pilot::new);
             if self.pilot.is_none() {
                 self.retry = 0.4;
             }
@@ -450,7 +746,9 @@ impl Autopilot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::game::platforms::{Platform, PlatformKind};
+    use crate::game::pieces::PieceKind;
+    use crate::game::platforms::Platform;
+    use crate::game::stage::trial;
     use crate::game::stage::{STAGE_COUNT, expand, gap_between, stage_def, tech_through};
     use crate::math::cylindrical::CylAabb;
 
@@ -470,7 +768,7 @@ mod tests {
         let mut p = Player::new(1.0, 0.0);
         p.ground = Some(0);
         p.refill(tech);
-        find_plan(&p, &course, &profile, tech, &[1], &mut Rng::new(1)).is_some()
+        find_plan(&p, &course, &profile, tech, &[1], &mut Rng::new(1), false).is_some()
     }
 
     #[test]
@@ -510,8 +808,8 @@ mod tests {
         let (def, tech) = (stage_def(index), tech_through(index));
         let mut failed = Vec::new();
         for seed in seeds.clone() {
-            let stage = expand(index, &def, seed);
-            if let Err(step) = verify(&stage, &tech, &|_| {}) {
+            let mut stage = expand(index, &def, seed);
+            if let Err(step) = stage.prove(&tech, &|_| {}) {
                 failed.push((seed, step));
                 println!("seed {seed} step {step}: {}", describe(&stage, step));
             }
@@ -543,6 +841,243 @@ mod tests {
         stratum_4_is_climbable: 3;
         stratum_5_is_climbable: 4;
         stratum_6_is_climbable: 5;
+    }
+
+    /// Every set-piece must be climbable, nearly always, with only the moves
+    /// owned on the first stratum that uses it.
+    fn piece(kind: PieceKind, index: usize) {
+        const SEEDS: u64 = 16;
+        let tech = tech_through(index);
+        let mut failed = Vec::new();
+        for seed in 0..SEEDS {
+            let mut stage = trial(index, kind, seed);
+            if let Err(step) = stage.prove(&tech, &|_| {}) {
+                println!("seed {seed} step {step}: {}", describe(&stage, step));
+                failed.push((seed, step));
+            }
+        }
+        let n = failed.len();
+        assert!(
+            n as u64 <= SEEDS / 8,
+            "{kind:?}: {n} of {SEEDS}: {failed:?}"
+        );
+    }
+
+    macro_rules! pieces {
+        ($($name:ident: $k:ident $i:expr;)*) => {$(
+            #[test]
+            fn $name() { piece(PieceKind::$k, $i); }
+        )*};
+    }
+
+    pieces! {
+        piece_bricks: Bricks 0;
+        piece_buttress: Buttress 0;
+        piece_chute: Chute 0;
+        piece_perch: Perch 0;
+        piece_cracked: Cracked 0;
+        piece_crypt: Crypt 0;
+        piece_vista: Vista 0;
+        piece_seesaw: Seesaw 1;
+        piece_hatch: Hatch 1;
+        piece_buckets: Buckets 1;
+        piece_plume: Plume 1;
+        piece_chains: Chains 2;
+        piece_drum: Drum 2;
+        piece_wheel: Wheel 2;
+        piece_crane: Crane 3;
+        piece_window: Window 4;
+        piece_pylons: Pylons 4;
+        piece_astrolabe: Astrolabe 5;
+    }
+
+    /// What a hop relies on, for the forgiveness table.
+    fn label(c: &Course, from: &Platform, to: &Platform, r: f32) -> String {
+        let y = from.home.y_max;
+        let near = |t: f32| (delta_theta(from.home.theta, t) * r).abs() < 14.0;
+        let level = |h: f32| (-2.0..9.5).contains(&(h - y));
+        let gap = (delta_theta(from.home.theta, to.home.theta).abs()
+            - from.home.half_theta
+            - to.home.half_theta)
+            * r;
+        let rise = to.home.y_max - y;
+        let has = |f: fn(&PropKind) -> bool| {
+            c.props
+                .iter()
+                .any(|p| f(&p.kind) && near(p.theta) && level(p.y))
+        };
+        if from.terrace {
+            return "from a floor".into();
+        }
+        if matches!(from.kind, PlatformKind::Tilt { .. }) {
+            return "off a seesaw".into();
+        }
+        if matches!(from.kind, PlatformKind::Hatch { .. }) {
+            return "off a hatch".into();
+        }
+        if from.rise() != 0.0 {
+            return if from.slide > 6.0 {
+                "off a chute"
+            } else {
+                "off a buttress"
+            }
+            .into();
+        }
+        if gap > 7.0 || rise > 5.9 {
+            let far = [
+                (
+                    has(|k| matches!(k, PropKind::Door { .. })),
+                    "through a crypt",
+                ),
+                (
+                    has(|k| matches!(k, PropKind::Window { .. })),
+                    "through a window",
+                ),
+                (has(|k| matches!(k, PropKind::Chain { .. })), "along chains"),
+                (has(|k| *k == PropKind::Pylon), "up pylons"),
+                (has(|k| matches!(k, PropKind::Plume { .. })), "up steam"),
+                (
+                    c.anchors
+                        .iter()
+                        .any(|a| a.sweep != Sweep::Fixed && level(a.y - 2.0)),
+                    "on a crane or astrolabe",
+                ),
+            ];
+            if let Some((_, name)) = far.iter().find(|f| f.0) {
+                return (*name).into();
+            }
+        }
+        match (to.kind, to.look) {
+            (_, l) if l != crate::game::platforms::Look::Plain => format!("onto a {l:?}"),
+            (PlatformKind::Static, _) if to.spin != 0.0 => "onto a drum".into(),
+            (k, _) => {
+                let k = format!("{k:?}");
+                format!("onto {}", k.split([' ', '{']).next().unwrap_or(""))
+            }
+        }
+    }
+
+    /// How many careless attempts at each kind of hop succeed. Not a pass or
+    /// fail: a way to see which pieces would frustrate a person.
+    /// `REVOLVE_STAGE=0..5`.
+    #[test]
+    #[ignore = "diagnostic"]
+    fn forgiveness() {
+        const TRIES: u32 = 120;
+        let index: usize = std::env::var("REVOLVE_STAGE").map_or(0, |v| v.parse().unwrap());
+        let tech = tech_through(index);
+        let mut table: std::collections::BTreeMap<String, Vec<f32>> = Default::default();
+        for seed in 0..3 {
+            let mut s = expand(index, &stage_def(index), seed);
+            if s.prove(&tech, &|_| {}).is_err() {
+                continue;
+            }
+            let route = s.course.route();
+            let mut rng = Rng::new(seed + 77);
+            let (mut p, mut c) = (Player::new(0.0, 0.0), s.course.clone());
+            p.ground = route[0].first().copied();
+            p.refill(&tech);
+            let mut i = 1;
+            while let Some(targets) = route.get(i) {
+                let from = c.platforms[p.ground.unwrap() as usize].clone();
+                let first = &c.platforms[targets[0] as usize];
+                let r = play_radius(&s.profile, p.body.y);
+                if from.terrace {
+                    let aside = if first.solid {
+                        1.6 / r + first.home.half_theta
+                    } else {
+                        0.0
+                    };
+                    p.body.theta = first.home.theta - aside;
+                }
+                let name = label(&c, &from, first, r);
+                let modes = modes_from(&p, &c, r, &tech);
+                let mut landed = Vec::new();
+                for a in 0..TRIES {
+                    let plan = Plan::random(&mut rng, a, &modes, true);
+                    landed.extend(simulate(plan, &p, &c, &s.profile, &tech, targets));
+                }
+                let share = landed.len() as f32 / TRIES as f32;
+                if share < 0.06 {
+                    let (dy, w) = (
+                        first.home.y_max - from.home.y_max,
+                        first.home.half_theta * 2.0 * r,
+                    );
+                    println!(
+                        "{index} HARD seed {seed} step {i} {name}: {:.1}% rise {dy:.1} width {w:.1} {:?} {:?} -> {:?} solid {}",
+                        share * 100.0,
+                        modes,
+                        from.kind,
+                        first.kind,
+                        first.solid
+                    );
+                }
+                table.entry(name).or_default().push(share * 100.0);
+                // Carry on from any success; start the next hop fresh if not.
+                if let Some(next) = landed.pop() {
+                    (p, c) = next;
+                } else {
+                    let t = &c.platforms[targets[0] as usize];
+                    p.place(t.aabb.theta, t.aabb.y_max);
+                    p.refill(&tech);
+                    p.ground = Some(targets[0]);
+                }
+                let at = p.ground.and_then(|g| c.platforms[g as usize].route);
+                i = at.map_or(i, |o| o as usize).max(i) + 1;
+            }
+        }
+        for (name, mut v) in table {
+            v.sort_by(f32::total_cmp);
+            let mid = v[v.len() / 2];
+            println!(
+                "{index} {name:24} n {:3}  worst {:5.1}%  median {mid:5.1}%",
+                v.len(),
+                v[0]
+            );
+        }
+    }
+
+    /// Prints what stands around a hop: `REVOLVE_HOP=stage,seed,step`.
+    #[test]
+    #[ignore = "diagnostic"]
+    fn look_at_hop() {
+        let var = std::env::var("REVOLVE_HOP").expect("set REVOLVE_HOP=stage,seed,step");
+        let v: Vec<u64> = var.split(',').map(|x| x.parse().unwrap()).collect();
+        let (index, step) = (v[0] as usize, v[2] as usize);
+        let mut s = expand(index, &stage_def(index), v[1]);
+        println!("{:?}", s.prove(&tech_through(index), &|_| {}));
+        let route = s.course.route();
+        let from = s.course.platforms[route[step - 1][0] as usize].home;
+        let r = play_radius(&s.profile, from.y_max);
+        let at = |t: f32| delta_theta(from.theta, t) * r;
+        for (i, p) in s.course.platforms.iter().enumerate() {
+            let (x, y) = (at(p.home.theta), p.home.y_max - from.y_max);
+            if x.abs() < 12.0 && (-4.0..9.0).contains(&y) {
+                let half = p.home.half_theta * r;
+                println!(
+                    "{i:3} route {:?} x {:.1}..{:.1} y {y:.1} solid {} {:?}",
+                    p.route,
+                    x - half,
+                    x + half,
+                    p.solid,
+                    p.kind
+                );
+            }
+        }
+        for p in &s.course.props {
+            println!(
+                "prop x {:.1} y {:.1} {:?}",
+                at(p.theta),
+                p.y - from.y_max,
+                p.kind
+            );
+        }
+        for h in &s.course.hazards {
+            let y = h.aabb.y_min - from.y_max;
+            if y.abs() < 6.0 {
+                println!("hazard x {:.1} y {y:.1} {:?}", at(h.aabb.theta), h.kind);
+            }
+        }
     }
 
     #[test]

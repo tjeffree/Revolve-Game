@@ -22,26 +22,50 @@
         ambient_up: (0.105, 0.085, 0.090), ambient_down: (0.110, 0.045, 0.022),
     ),
     decor: (ribs: 14, rib_metal: true, cornice_every: 7.5, window: Grate, window_density: 0.55, pipes: 13, brass: false),
+    masonry: (
+        faces: 4.1, skins: (CastIron, Slag), blend: 0.72,
+        tiers: [(-40.0, Bulge), (24.0, Truss), (48.0, Octagon), (74.0, Fluted), (90.0, Truss)],
+        breaches: [(52.0, 60.0, 2.6, 4.6)],
+        ruin: 0.55,
+    ),
+    sky: (
+        moon: 5.2, clouds: [(-18.0, 0.8), (66.0, 0.55)],
+        weather: [(0.0, Embers), (44.0, Ash), (70.0, Rain)], freighters: 2, drakes: 0,
+    ),
+    // Iron stacks, and supply chains reaching away to them.
+    horizon: [
+        (theta_anchor: 0.2, distance_factor: 0.95, silhouette: FoundryStack, emissive_color: (1.0, 0.46, 0.10), linked_chains: true),
+        (theta_anchor: 1.2, distance_factor: 0.60, silhouette: FoundryStack, emissive_color: (1.0, 0.40, 0.08)),
+        (theta_anchor: 2.2, distance_factor: 0.80, silhouette: GearShaft, emissive_color: (0.95, 0.60, 0.20), linked_chains: true),
+        (theta_anchor: 3.3, distance_factor: 0.50, silhouette: RuinedColossus, emissive_color: (0.9, 0.35, 0.10)),
+        (theta_anchor: 4.2, distance_factor: 0.90, silhouette: FoundryStack, emissive_color: (1.0, 0.50, 0.14), linked_chains: true),
+        (theta_anchor: 5.3, distance_factor: 0.55, silhouette: LeaningSpire, emissive_color: (0.9, 0.40, 0.12)),
+    ],
     profile: [(0.0, 13.0), (20.0, 19.0), (44.0, 21.0), (62.0, 12.0), (80.0, 11.0), (100.0, 16.0)],
     rising: (delay: 14.0, speed: 0.62, max_lag: 25.0),
     sections: [
-        // Tall steps that only a double jump clears, then the first pistons.
-        (top: 22.0, content: Authored(
-            platforms: [
-                (start: 0.20, end: 0.58, y: 3.8),
-                (start: 0.76, end: 1.08, y: 7.4),
-                (start: 1.24, end: 1.50, y: 9.6, kind: Lift(amp: 1.4, period: 4.2, phase: 0.0)),
-                (start: 1.66, end: 2.00, y: 13.4),
-                (start: 2.14, end: 2.40, y: 15.4, kind: Slide(amp: 0.12, period: 4.0, phase: 1.0)),
-                (start: 2.60, end: 2.92, y: 18.6, kind: Belt(speed: -3.0)),
+        // Tall steps that only a double jump clears, then a boiler hatch and
+        // a counterweighted beam to be thrown by.
+        (top: 25.0, content: Authored(
+            features: [
+                Ledge(theta: (0.20, 0.58), y: 3.8),
+                Ledge(theta: (0.76, 1.08), y: 7.4),
+                Prop(kind: BoilerHatch(launch_vel: (3.0, 24.6), charge_time_s: 0.6), theta: 1.26, y: 8.6, radius_m: 1.4),
+                Ledge(theta: (1.44, 1.74), y: 14.4),
+                Prop(kind: CrackedFacade(height_m: 6.0, slabs: 4), theta: 1.52, y: 14.5, radius_m: 1.7),
+                PivotBeam(anchor: (2.00, 15.8), span_rad: 0.38, max_tilt: 0.85, counterweight: true),
+                Ledge(theta: (2.28, 2.56), y: 20.4),
+                Ledge(theta: (2.66, 2.88), y: 17.4, kind: Lift(amp: 1.4, period: 4.2, phase: 0.0), side: true),
             ],
-            enemies: [(kind: Halberdier, theta: 1.83, y: 13.4), (kind: Turret, theta: 0.92, y: 11.5)],
-            torches: [(0.4, 6.4), (1.83, 15.8), (2.76, 21.0)],
+            enemies: [(kind: Halberdier, theta: 0.92, y: 7.4), (kind: Turret, theta: 1.9, y: 20.0)],
+            torches: [(0.4, 6.4), (1.66, 16.8), (2.42, 22.8)],
         )),
         (top: 48.0, shrine: -4.6, content: Procedural(
             seed: 201,
             gap: (1.4, 4.2), rise: (2.3, 3.8), width: (3.4, 5.8),
-            styles: [(Static, 3.5), (Lift, 2.0), (Slide, 1.8), (Belt, 1.4), (Gear, 1.0)],
+            styles: [(Static, 3.0), (Lift, 1.2), (Slide, 1.0), (Belt, 1.0), (Gear, 0.6)],
+            pieces: [(Seesaw, 2.0), (Hatch, 1.9), (Buckets, 2.0), (Plume, 1.4), (Bricks, 0.9), (Buttress, 0.6)],
+            extras: [(Facade, 0.20), (Ember, 0.05)],
             turn: 0.22, tempo: (3.6, 5.0),
             enemies: [(Halberdier, 3.0), (Gargoyle, 1.6), (Turret, 1.0)], enemy_every: 7.5,
             hazards: [(Steam, 0.32)],
@@ -49,7 +73,9 @@
         (top: 74.0, content: Procedural(
             seed: 202,
             gap: (1.6, 4.6), rise: (2.6, 4.1), width: (3.2, 5.2),
-            styles: [(Static, 3.0), (Lift, 1.8), (Slide, 1.8), (Belt, 1.4), (Gear, 1.4), (Shaft, 0.9), (Crumble, 1.0)],
+            styles: [(Static, 2.6), (Lift, 1.0), (Slide, 1.0), (Belt, 1.0), (Gear, 0.8), (Shaft, 0.7), (Crumble, 0.6)],
+            pieces: [(Seesaw, 1.9), (Hatch, 1.9), (Buckets, 2.0), (Plume, 1.4), (Buttress, 1.0), (Chute, 0.9), (Vista, 0.3)],
+            extras: [(Facade, 0.20), (Roost, 0.06), (Ember, 0.05)],
             turn: 0.22, tempo: (3.2, 4.6),
             enemies: [(Halberdier, 2.4), (Gargoyle, 1.8), (Turret, 1.4)], enemy_every: 7.0,
             hazards: [(Steam, 0.36)],
@@ -57,7 +83,9 @@
         (top: 100.0, shrine: 4.6, content: Procedural(
             seed: 203,
             gap: (2.0, 5.0), rise: (2.8, 4.3), width: (3.0, 4.8),
-            styles: [(Static, 2.6), (Lift, 2.0), (Slide, 2.0), (Belt, 1.4), (Gear, 1.6), (Crumble, 1.4)],
+            styles: [(Static, 2.4), (Lift, 1.2), (Slide, 1.2), (Belt, 1.0), (Gear, 0.9), (Crumble, 0.9)],
+            pieces: [(Seesaw, 1.9), (Hatch, 2.0), (Buckets, 2.0), (Plume, 1.5), (Wheel, 1.0), (Chute, 0.9)],
+            extras: [(Facade, 0.22), (Roost, 0.08), (Ember, 0.05)],
             turn: 0.20, tempo: (3.0, 4.2),
             enemies: [(Halberdier, 2.0), (Gargoyle, 2.0), (Turret, 1.6)], enemy_every: 6.5,
             hazards: [(Steam, 0.42)],

@@ -5,6 +5,7 @@
 
 use crate::game::physics::{Body, Contacts, move_body, play_radius};
 use crate::game::platforms::Course;
+use crate::game::props::PropKind;
 use crate::math::cylindrical::{TowerProfile, delta_theta, wrap_theta};
 use crate::math::{approach, smoothstep};
 use serde::{Deserialize, Serialize};
@@ -45,6 +46,14 @@ const SWING_ACCEL: f32 = 26.0;
 const SLAM_WINDUP: f32 = 0.09;
 const SLAM_SPEED: f32 = 34.0;
 pub const HURT_IFRAMES: f32 = 1.15;
+/// Leaving a chain: up, and along in the held direction.
+const CHAIN_JUMP: (f32, f32) = (15.4, 10.6);
+/// Bounce from bursting through a pylon.
+const PYLON_BOOST: f32 = 11.0;
+/// Seconds before the same window can be entered again.
+const WARP_COOLDOWN: f32 = 0.35;
+/// Walking through a crypt, per radian travelled, plus the two thresholds.
+const CRYPT_TIME: (f32, f32) = (0.26, 0.35);
 
 /// Permanent movement and combat unlocks, granted by reaching strata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -149,6 +158,25 @@ pub enum MoveEvent {
     SlamStart,
     SlamLand,
     Footstep,
+    /// Thrown by a hatch or a counterweight at this speed.
+    Thrown(f32),
+    /// Kicked off the chain at this index.
+    ChainJump(usize),
+    /// Dashed into the window at this index and out of its twin.
+    Warp(usize),
+    /// Dashed through the pylon at this index.
+    PylonDash(usize),
+    EnterCrypt,
+    LeaveCrypt,
+}
+
+/// Walking through the inside of the tower from one door to another.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Crypt {
+    from: (f32, f32),
+    to: (f32, f32),
+    t: f32,
+    time: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -196,6 +224,12 @@ pub struct Player {
     pub iframes: f32,
     dropping: Option<u32>,
     drop_timer: f32,
+    pub crypt: Option<Crypt>,
+    warp_cooldown: f32,
+    /// Fall speed at the moment of landing, for one step; 0 otherwise.
+    pub impact: f32,
+    /// Racing down a slope.
+    pub coasting: bool,
     /// Control is suspended while reeling from a hit.
     pub stun: f32,
     // Animation state.
@@ -240,6 +274,10 @@ impl Player {
             iframes: 0.0,
             dropping: None,
             drop_timer: 0.0,
+            crypt: None,
+            warp_cooldown: 0.0,
+            impact: 0.0,
+            coasting: false,
             stun: 0.0,
             run_phase: 0.0,
             squash: 0.0,
@@ -249,6 +287,19 @@ impl Player {
 
     pub fn is_dashing(&self) -> bool {
         self.dash_time > 0.0
+    }
+
+    /// The current or latest dash was not purely horizontal.
+    pub fn dash_is_vertical(&self) -> bool {
+        self.dash_dir.1.abs() > 0.1
+    }
+
+    /// 0..1: how deep inside the tower the player is while in a crypt.
+    pub fn recess(&self) -> f32 {
+        self.crypt.map_or(0.0, |c| {
+            let f = (c.t / c.time).clamp(0.0, 1.0);
+            smoothstep(0.0, 0.16, f.min(1.0 - f))
+        })
     }
 
     pub fn is_slamming(&self) -> bool {
@@ -311,6 +362,11 @@ impl Player {
         events: &mut Vec<MoveEvent>,
     ) {
         self.prev = (self.body.theta, self.body.y);
+        self.impact = 0.0;
+        if self.crypt.is_some() {
+            self.walk_crypt(tech, dt, events);
+            return;
+        }
         let locked = self.stun > 0.0;
         let input = if locked { Intent::default() } else { *intent };
 
@@ -325,6 +381,7 @@ impl Player {
         tick(&mut self.iframes);
         tick(&mut self.stun);
         tick(&mut self.drop_timer);
+        tick(&mut self.warp_cooldown);
         self.squash = approach(self.squash, 0.0, 5.0 * dt);
         if self.drop_timer == 0.0 {
             self.dropping = None;
@@ -342,6 +399,10 @@ impl Player {
             self.facing = input.x.signum();
         }
 
+        if self.try_crypt(&input, course, profile, events) {
+            return;
+        }
+        self.take_throw(&input, course, tech, events);
         self.try_grapple(&input, course, profile, tech, events);
         self.try_dash(&input, tech, events);
 
@@ -359,9 +420,10 @@ impl Player {
         } else if self.swing.is_some() {
             self.swing_forces(&input, course, profile, dt);
         } else {
-            self.walk_forces(&input, dt);
+            self.walk_forces(&input, course, profile, dt);
+            self.ride_steam(course, profile, dt);
         }
-        self.try_jump(&input, course, tech, events);
+        self.try_jump(&input, course, profile, tech, events);
         match self.slam {
             Slam::Windup(t) => {
                 self.body.vx *= 0.8;
@@ -390,14 +452,174 @@ impl Player {
             self.dropping,
         );
         self.after_move(&input, c, tech, fall_speed, dt, events);
+        self.dash_through(course, profile, tech, events);
     }
 
-    fn walk_forces(&mut self, input: &Intent, dt: f32) {
+    /// The player's own box, for touching things.
+    fn reach_box(&self, profile: &TowerProfile) -> crate::math::cylindrical::CylAabb {
+        self.body.aabb(play_radius(profile, self.body.y))
+    }
+
+    /// Step through a crypt door: up or interact while standing at one.
+    fn try_crypt(
+        &mut self,
+        input: &Intent,
+        course: &Course,
+        profile: &TowerProfile,
+        events: &mut Vec<MoveEvent>,
+    ) -> bool {
+        if self.ground.is_none() || self.is_dashing() || !(input.interact_pressed || input.y > 0.7)
+        {
+            return false;
+        }
+        let r = |y: f32| play_radius(profile, y);
+        let is_door = |k: &PropKind| matches!(k, PropKind::Door { .. });
+        let at = course.touching(&self.reach_box(profile), r, |p| is_door(&p.kind));
+        let Some(PropKind::Door { exit }) = at.map(|i| course.props[i].kind) else {
+            return false;
+        };
+        let from = (self.body.theta, self.body.y);
+        let time = CRYPT_TIME.0 * delta_theta(from.0, exit.0).abs() + CRYPT_TIME.1;
+        self.crypt = Some(Crypt {
+            from,
+            to: exit,
+            t: 0.0,
+            time,
+        });
+        (self.body.vx, self.body.vy) = (0.0, 0.0);
+        self.iframes = self.iframes.max(time + 0.3);
+        self.facing = delta_theta(from.0, exit.0).signum();
+        events.push(MoveEvent::EnterCrypt);
+        true
+    }
+
+    fn walk_crypt(&mut self, tech: &TechSet, dt: f32, events: &mut Vec<MoveEvent>) {
+        let Some(c) = &mut self.crypt else { return };
+        c.t += dt;
+        let f = smoothstep(0.0, 1.0, c.t / c.time);
+        let arc = delta_theta(c.from.0, c.to.0);
+        self.body.theta = wrap_theta(c.from.0 + arc * f);
+        self.body.y = c.from.1 + (c.to.1 - c.from.1) * f;
+        self.run_phase += dt * 2.6;
+        self.iframes = (self.iframes - dt).max(0.0);
+        self.ground = None;
+        if c.t >= c.time {
+            (self.body.theta, self.body.y) = c.to;
+            self.crypt = None;
+            self.prev = c_end(&self.body);
+            self.refill(tech);
+            events.push(MoveEvent::LeaveCrypt);
+        }
+    }
+
+    /// Hatches and counterweights throw whoever is standing on them.
+    fn take_throw(
+        &mut self,
+        input: &Intent,
+        course: &Course,
+        tech: &TechSet,
+        events: &mut Vec<MoveEvent>,
+    ) {
+        let throw = self
+            .ground
+            .and_then(|g| course.platforms.get(g as usize))
+            .and_then(|p| p.fire);
+        let Some((vx, vy)) = throw else { return };
+        self.launch(vx + input.x * 4.0, vy, 0.0);
+        self.jump_buffer = 0.0;
+        self.squash = -0.8;
+        self.refill(tech);
+        events.push(MoveEvent::Thrown(vy));
+    }
+
+    fn ride_steam(&mut self, course: &Course, profile: &TowerProfile, dt: f32) {
+        if self.ground.is_some() || self.is_slamming() {
+            return;
+        }
+        let r = |y: f32| play_radius(profile, y);
+        let in_steam = |k: &PropKind| matches!(k, PropKind::Plume { .. });
+        let at = course.touching(&self.reach_box(profile), r, |p| in_steam(&p.kind));
+        let Some((vx, vy)) = at.and_then(|i| course.props[i].draught(course.time)) else {
+            return;
+        };
+        if self.body.vy < vy {
+            self.body.vy = approach(self.body.vy, vy, 150.0 * dt);
+        }
+        if vx != 0.0 {
+            self.body.vx = approach(self.body.vx, vx, 90.0 * dt);
+        }
+        self.rising_jump = false;
+    }
+
+    /// Stained glass and pylons, which only a dash can pass through.
+    fn dash_through(
+        &mut self,
+        course: &Course,
+        profile: &TowerProfile,
+        tech: &TechSet,
+        events: &mut Vec<MoveEvent>,
+    ) {
+        if !self.is_dashing() {
+            return;
+        }
+        let r = |y: f32| play_radius(profile, y);
+        let me = self.reach_box(profile);
+        if self.warp_cooldown == 0.0
+            && let Some(i) = course.touching(&me, r, |p| matches!(p.kind, PropKind::Window { .. }))
+            && let PropKind::Window { exit, boost } = course.props[i].kind
+            && let Some(out) = course.props.get(exit)
+        {
+            // Leave with the direction and speed of the dash, plus a kick.
+            let (dx, dy) = self.dash_dir;
+            self.body.theta = out.theta;
+            self.body.y = out.y - self.body.height * 0.5;
+            self.prev = c_end(&self.body);
+            self.launch(dx * (RUN_SPEED + boost), dy * boost + 9.0, 0.0);
+            self.warp_cooldown = WARP_COOLDOWN;
+            self.dash_cooldown = 0.0;
+            self.refill(tech);
+            events.push(MoveEvent::Warp(i));
+        } else if let Some(i) =
+            course.touching(&me, r, |p| p.kind == PropKind::Pylon && p.since > 0.3)
+        {
+            let (dx, dy) = self.dash_dir;
+            self.launch(dx * RUN_SPEED, (dy * 16.0).max(PYLON_BOOST), 0.0);
+            self.dash_cooldown = 0.0;
+            self.refill(tech);
+            events.push(MoveEvent::PylonDash(i));
+        }
+    }
+
+    fn walk_forces(&mut self, input: &Intent, course: &Course, profile: &TowerProfile, dt: f32) {
         let grounded = self.ground.is_some();
+        self.coasting = false;
+        // Downhill gives speed that a jump then carries across open air.
+        let slope = self
+            .ground
+            .and_then(|g| course.platforms.get(g as usize))
+            .filter(|p| p.rise() != 0.0)
+            .map(|p| {
+                let run = 2.0 * p.aabb.half_theta * play_radius(profile, self.body.y);
+                (p.rise() / run.max(0.1), p.slide)
+            });
         if self.steer_lock == 0.0 && self.stun == 0.0 {
-            let want = input.x * RUN_SPEED;
+            let mut want = input.x * RUN_SPEED;
+            let mut coast = false;
+            if let Some((grade, slide)) = slope {
+                let down = -grade.signum();
+                if input.x * down > 0.3 || (input.y < -0.5 && input.x.abs() < 0.3) {
+                    want = down * (RUN_SPEED + slide);
+                    coast = slide > 0.0;
+                } else {
+                    want *= 1.0 - (grade.abs() * 0.35).min(0.3);
+                }
+            }
+            self.coasting = coast;
             let speeding = self.body.vx.abs() > RUN_SPEED && want * self.body.vx > 0.0;
             let rate = match (grounded, input.x.abs() > 0.05) {
+                // Built up gradually, and kept for a stride at the bottom.
+                (true, _) if coast => 30.0,
+                (true, true) if speeding => 22.0,
                 (true, true) => GROUND_ACCEL,
                 (true, false) => GROUND_BRAKE,
                 // Preserve dash and swing momentum when steering with it.
@@ -436,19 +658,24 @@ impl Player {
         &mut self,
         input: &Intent,
         course: &Course,
+        profile: &TowerProfile,
         tech: &TechSet,
         events: &mut Vec<MoveEvent>,
     ) {
         if self.jump_buffer == 0.0 || self.is_slamming() {
             return;
         }
+        let r = |y: f32| play_radius(profile, y);
+        let is_chain = |k: &PropKind| matches!(k, PropKind::Chain { .. });
+        // A chain gives one kick each time it is reached.
+        let chain = (self.ground.is_none() && self.coyote == 0.0 && self.swing.is_none())
+            .then(|| course.touching(&self.reach_box(profile), r, |p| is_chain(&p.kind)))
+            .flatten()
+            .filter(|i| course.props[*i].since > 0.3);
         // Down + jump drops through a one-way ledge.
         if let Some(id) = self.ground
             && input.y < -0.5
-            && course
-                .platforms
-                .get(id as usize)
-                .is_some_and(|p| !p.is_wall() && !p.home.is_full_ring())
+            && course.platforms.get(id as usize).is_some_and(|p| !p.solid)
         {
             self.jump_buffer = 0.0;
             self.dropping = Some(id);
@@ -473,6 +700,18 @@ impl Player {
         if self.ground.is_some() || self.coyote > 0.0 {
             self.start_jump(JUMP_SPEED);
             events.push(MoveEvent::Jump);
+        } else if let Some(i) = chain {
+            let along = if input.x.abs() > 0.3 {
+                input.x.signum()
+            } else {
+                0.0
+            };
+            // Chime in with a swing already under way.
+            let swing = (course.props[i].sway * along).max(0.0) * 6.0;
+            self.start_jump(CHAIN_JUMP.0);
+            self.body.vx = along * (CHAIN_JUMP.1 + swing);
+            self.refill(tech);
+            events.push(MoveEvent::ChainJump(i));
         } else if self.wall_coyote > 0.0 {
             let away = -self.wall_side;
             self.start_jump(WALL_JUMP_Y);
@@ -647,6 +886,9 @@ impl Player {
         self.ground = c.ground;
         self.wall = c.wall;
         if c.ground.is_some() {
+            if !was_grounded {
+                self.impact = fall_speed.max(0.0);
+            }
             if !was_grounded && self.air_time > 0.05 {
                 self.squash = smoothstep(4.0, 24.0, fall_speed);
                 events.push(MoveEvent::Land(fall_speed));
@@ -687,10 +929,17 @@ impl Player {
     }
 }
 
+/// Interpolation start for a body that has just been moved instantly.
+fn c_end(b: &Body) -> (f32, f32) {
+    (b.theta, b.y)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::game::platforms::{Anchor, Platform, PlatformKind};
+    use crate::game::props::Prop;
+
     use crate::math::cylindrical::CylAabb;
     use std::f32::consts::TAU;
 
@@ -720,7 +969,10 @@ mod tests {
         }
 
         fn floor() -> Platform {
-            Platform::new(PlatformKind::Static, CylAabb::from_arc(0.0, TAU, -1.0, 0.0))
+            let ring = CylAabb::from_arc(0.0, TAU, -1.0, 0.0);
+            let mut p = Platform::new(PlatformKind::Static, ring);
+            p.solid = true;
+            p
         }
 
         fn step(&mut self, i: Intent) {
@@ -953,10 +1205,7 @@ mod tests {
     #[test]
     fn grapple_swings_and_flings() {
         let mut r = Rig::new(vec![Rig::floor()], &[Tech::Grapple]);
-        r.course.anchors = vec![Anchor {
-            theta: 1.0 + 6.0 / 13.25,
-            y: 16.0,
-        }];
+        r.course.anchors = vec![Anchor::fixed(1.0 + 6.0 / 13.25, 16.0)];
         r.p.body.y = 10.0;
         let hold = Intent {
             grapple_held: true,
@@ -979,6 +1228,143 @@ mod tests {
         assert_eq!(r.count(|e| *e == MoveEvent::GrappleRelease), 1);
     }
 
+    fn with_props(props: Vec<Prop>, tech: &[Tech]) -> Rig {
+        let mut r = Rig::new(vec![Rig::floor()], tech);
+        r.course.props = props;
+        r.p.refill(&r.tech.clone());
+        r
+    }
+
+    #[test]
+    fn slopes_build_speed_that_a_leap_carries() {
+        let far = |slide: f32| {
+            let ramp = Platform::ramp((1.0, 6.0), (1.8, 3.0), 0.4, slide);
+            let mut r = Rig::new(vec![ramp], &[]);
+            r.p.body.theta = 1.05;
+            r.p.body.y = 6.0;
+            r.run(0.1, IDLE);
+            while delta_theta(r.p.body.theta, 1.79) > 0.0 && r.p.ground.is_some() {
+                r.step(RIGHT);
+            }
+            assert_eq!(r.p.coasting, slide > 0.0);
+            let from = r.p.body.theta;
+            r.step(Intent { x: 1.0, ..PRESS });
+            r.run(0.6, Intent { x: 1.0, ..HOLD });
+            delta_theta(from, r.p.body.theta) * 13.25
+        };
+        let (plain, racing) = (far(0.0), far(7.0));
+        assert!(racing > plain + 2.0, "{plain} m against {racing} m");
+    }
+
+    #[test]
+    fn hatches_and_beams_throw_the_player() {
+        let home = CylAabb::new(1.0, 1.4 / 13.25, -0.5, 0.0);
+        let hatch = PlatformKind::Hatch {
+            launch: (3.0, 24.0),
+            charge: 0.5,
+        };
+        let mut r = Rig::new(vec![Platform::new(hatch, home)], &[Tech::DoubleJump]);
+        for _ in 0..120 {
+            r.step(IDLE);
+            if let Some(g) = r.p.ground {
+                r.course.press(g, r.p.body.theta, r.p.impact);
+            }
+        }
+        assert_eq!(r.count(|e| matches!(e, MoveEvent::Thrown(_))), 1);
+        assert!(r.p.body.y > 4.0, "only reached {}", r.p.body.y);
+        assert!(r.p.can_double_jump(), "a throw leaves the air moves intact");
+    }
+
+    #[test]
+    fn chains_give_one_kick_in_the_held_direction() {
+        let chain = Prop::new(PropKind::Chain { len: 5.0 }, 1.1, 8.0);
+        let mut r = with_props(vec![chain], &[]);
+        r.p.body.y = 5.0;
+        r.p.body.theta = 1.1;
+        r.step(Intent { x: 1.0, ..PRESS });
+        assert_eq!(r.count(|e| *e == MoveEvent::ChainJump(0)), 1);
+        assert!(r.p.body.vy > 14.0 && r.p.body.vx > 9.0);
+        // The course marks it used; until then it cannot fire twice.
+        r.course
+            .react(MoveEvent::ChainJump(0), &r.p.body.clone(), 13.25);
+        r.step(Intent { x: 1.0, ..PRESS });
+        assert_eq!(r.count(|e| matches!(e, MoveEvent::ChainJump(_))), 1);
+    }
+
+    #[test]
+    fn dashing_into_glass_comes_out_of_its_twin_at_speed() {
+        let glass = |exit, theta, y| Prop::new(PropKind::Window { exit, boost: 5.0 }, theta, y);
+        let mut r = with_props(vec![glass(1, 1.25, 1.0), glass(0, 2.5, 9.0)], &[Tech::Dash]);
+        r.run(0.3, RIGHT);
+        assert_eq!(
+            r.count(|e| matches!(e, MoveEvent::Warp(_))),
+            0,
+            "walking past"
+        );
+        let mut r = with_props(vec![glass(1, 1.25, 1.0), glass(0, 2.5, 9.0)], &[Tech::Dash]);
+        r.run(0.05, IDLE);
+        r.step(Intent {
+            dash_pressed: true,
+            ..RIGHT
+        });
+        r.run(0.16, RIGHT);
+        assert_eq!(r.count(|e| *e == MoveEvent::Warp(0)), 1);
+        assert!(delta_theta(2.5, r.p.body.theta) > 0.0 && r.p.body.y > 7.0);
+        assert!(r.p.body.vx > 12.0, "momentum lost: {}", r.p.body.vx);
+        assert_eq!(r.p.dash_charges, 1, "and the dash comes back");
+    }
+
+    #[test]
+    fn crypt_doors_lead_through_to_the_far_face() {
+        let exit = (1.0 + std::f32::consts::PI, 3.0);
+        let mut r = with_props(vec![Prop::new(PropKind::Door { exit }, 1.0, 0.0)], &[]);
+        r.run(0.1, IDLE);
+        r.step(Intent {
+            interact_pressed: true,
+            ..IDLE
+        });
+        assert!(r.p.crypt.is_some() && r.p.iframes > 1.0);
+        r.run(0.6, RIGHT);
+        assert!(r.p.recess() > 0.9, "deep inside by now");
+        r.run(1.0, IDLE);
+        assert!(r.p.crypt.is_none() && r.p.recess() == 0.0);
+        assert_eq!(r.count(|e| *e == MoveEvent::LeaveCrypt), 1);
+        assert!(delta_theta(exit.0, r.p.body.theta).abs() < 0.01);
+    }
+
+    #[test]
+    fn pylons_hand_back_the_dash_that_went_through_them() {
+        let mut r = with_props(vec![Prop::new(PropKind::Pylon, 1.2, 5.9)], &[Tech::Dash]);
+        r.p.body.y = 5.0;
+        r.step(Intent {
+            dash_pressed: true,
+            ..RIGHT
+        });
+        r.run(0.12, RIGHT);
+        assert_eq!(r.count(|e| *e == MoveEvent::PylonDash(0)), 1);
+        assert_eq!(r.p.dash_charges, 1);
+        assert!(r.p.body.vy > 6.0, "and a lift: {}", r.p.body.vy);
+    }
+
+    #[test]
+    fn steam_carries_a_jumper_far_above_a_jump() {
+        let plume = PropKind::Plume {
+            half: 1.2,
+            h: 8.0,
+            lean: 0.0,
+            period: 0.0,
+        };
+        let mut r = with_props(vec![Prop::new(plume, 1.0, 0.5)], &[]);
+        r.run(0.05, IDLE);
+        r.step(PRESS);
+        let mut top: f32 = 0.0;
+        for _ in 0..200 {
+            r.step(HOLD);
+            top = top.max(r.p.body.y);
+        }
+        assert!((8.0..13.0).contains(&top), "{top}");
+    }
+
     #[test]
     fn slam_drops_hard_and_reports_landing() {
         let mut r = Rig::new(vec![Rig::floor()], &[Tech::HeavySlam]);
@@ -990,7 +1376,7 @@ mod tests {
     }
 
     #[test]
-    fn drops_through_ledges_but_not_ring_floors() {
+    fn drops_through_grates_but_not_stone() {
         let ledge = Platform::new(PlatformKind::Static, CylAabb::from_arc(0.5, 1.5, 3.6, 4.0));
         let mut r = Rig::new(vec![Rig::floor(), ledge], &[]);
         r.p.body.y = 4.0;
@@ -1001,7 +1387,7 @@ mod tests {
         r.run(0.8, IDLE);
         assert_eq!(r.p.ground, Some(0));
         r.step(down);
-        assert!(r.p.body.vy > 0.0, "ring floors give a normal jump");
+        assert!(r.p.body.vy > 0.0, "stone floors give a normal jump");
     }
 
     #[test]

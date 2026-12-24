@@ -51,11 +51,15 @@ pub struct Enemy {
     /// Telegraphs shorten slightly with altitude.
     haste: f32,
     cooldown: f32,
+    /// Bolted to the wall until the player comes this close (metres).
+    pub asleep: Option<f32>,
 }
 
 /// What an enemy did this step.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Action {
+    /// A sleeping statue has torn itself off the wall.
+    Wake,
     Telegraph,
     Lunge,
     /// Fire a bolt with this velocity (m/s along the wall and up).
@@ -82,7 +86,7 @@ impl Enemy {
             && let Some(p) = course.platforms.iter().find(|p| {
                 !p.is_wall()
                     && (p.home.y_max - s.y).abs() < 0.3
-                    && !p.home.is_full_ring()
+                    && !p.terrace
                     && p.home.contains_theta(s.theta)
             })
         {
@@ -115,6 +119,7 @@ impl Enemy {
             clock: s.theta * 7.0,
             haste: 1.0 - 0.05 * stage as f32,
             cooldown: 0.8,
+            asleep: s.asleep,
         }
     }
 
@@ -152,6 +157,7 @@ impl Enemy {
 
     /// Apply damage. Returns true if this killed it.
     pub fn damage(&mut self, amount: f32, knock: f32) -> bool {
+        self.asleep = None;
         self.hp -= amount;
         self.flash = 1.0;
         // Heavy hits interrupt; a lunge in progress cannot be stopped.
@@ -181,6 +187,15 @@ impl Enemy {
         let r = play_radius(profile, self.body.y);
         let dx = delta_theta(self.body.theta, player.theta) * r;
         let dy = player.centre_y() - self.body.centre_y();
+        if let Some(near) = self.asleep {
+            if dx.hypot(dy) > near {
+                return;
+            }
+            // A clear start before it can do anything.
+            self.asleep = None;
+            self.cooldown = 1.1;
+            out.push(Action::Wake);
+        }
         match self.kind {
             EnemyKind::Halberdier => self.halberdier(dx, dy, r, dt, out),
             EnemyKind::Gargoyle => self.gargoyle(dx, dy, r, dt, out),
@@ -401,6 +416,7 @@ mod tests {
             kind,
             theta,
             y: 5.0,
+            asleep: None,
         };
         Enemy::spawn(&s, 0, &course(), &profile())
     }

@@ -136,6 +136,7 @@ impl TowerProfile {
     }
 
     /// `dr/dy`, used to tilt the tower's surface normals.
+    #[cfg(test)]
     pub fn slope_at(&self, y: f32) -> f32 {
         const E: f32 = 0.05;
         (self.radius_at(y + E) - self.radius_at(y - E)) / (2.0 * E)

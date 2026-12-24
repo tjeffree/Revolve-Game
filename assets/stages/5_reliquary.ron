@@ -22,26 +22,55 @@
         ambient_up: (0.098, 0.090, 0.155), ambient_down: (0.060, 0.026, 0.090),
     ),
     decor: (ribs: 12, rib_metal: true, cornice_every: 12.0, window: Glass, window_density: 0.62, pipes: 3, brass: true),
+    masonry: (
+        faces: 1.4, skins: (Obsidian, Copper), blend: 0.60,
+        tiers: [(-40.0, Fluted), (25.0, Octagon), (54.0, Bulge), (83.0, Fluted), (100.0, Jagged)],
+        breaches: [(60.0, 68.0, 4.2, 6.0)],
+        ruin: 0.35,
+    ),
+    // Above the storm: the cloud deck falls away beneath the first floor.
+    sky: (
+        moon: 4.6, clouds: [(-9.0, 1.0), (72.0, 0.35)],
+        weather: [(0.0, Aether), (50.0, Ash), (80.0, Aether)], freighters: 1, drakes: 3,
+    ),
+    horizon: [
+        (theta_anchor: 0.5, distance_factor: 0.90, silhouette: Cathedral, emissive_color: (0.78, 0.30, 1.0), linked_chains: true),
+        (theta_anchor: 1.1, distance_factor: 0.80, silhouette: Cathedral, emissive_color: (0.36, 0.86, 1.0)),
+        (theta_anchor: 2.2, distance_factor: 0.55, silhouette: CrownNeedle, emissive_color: (0.7, 0.60, 1.0)),
+        (theta_anchor: 3.2, distance_factor: 0.95, silhouette: RuinedColossus, emissive_color: (0.78, 0.30, 1.0), linked_chains: true),
+        (theta_anchor: 4.2, distance_factor: 0.60, silhouette: Cathedral, emissive_color: (0.78, 0.30, 1.0)),
+        (theta_anchor: 5.3, distance_factor: 0.75, silhouette: GearShaft, emissive_color: (0.36, 0.86, 1.0)),
+    ],
     profile: [(0.0, 14.0), (20.0, 10.0), (46.0, 12.0), (68.0, 21.0), (92.0, 11.0), (112.0, 9.0)],
     rising: (delay: 12.0, speed: 0.86, max_lag: 24.0),
     sections: [
-        // Straight up: every step wants an upward dash.
-        (top: 25.0, content: Authored(
-            platforms: [
-                (start: 0.20, end: 0.52, y: 4.6),
-                (start: 0.70, end: 0.98, y: 9.6, kind: Phase(period: 4.0, duty: 0.66, offset: 0.0)),
-                (start: 1.20, end: 1.50, y: 14.0),
-                (start: 0.78, end: 1.04, y: 17.6, kind: Phase(period: 4.0, duty: 0.66, offset: 0.5)),
-                (start: 0.24, end: 0.56, y: 21.6),
+        // Through a window, then up a combination lock: two bands of the
+        // tower turning against each other.
+        (top: 26.0, content: Authored(
+            features: [
+                Ledge(theta: (0.20, 0.52), y: 4.6),
+                Prop(kind: StainedGlassPortal(exit_id: 2, exit_boost: 5.0), theta: 0.68, y: 6.0, linked_id: 1),
+                Prop(kind: StainedGlassPortal(exit_id: 1, exit_boost: 5.0), theta: 1.42, y: 12.2, linked_id: 2),
+                Ledge(theta: (1.78, 2.16), y: 12.4),
+                DrumRing(y_band: (13.2, 15.6), omega: 0.13, children: [
+                    Ledge(theta: (0.00, 0.36), y: 14.8), Ledge(theta: (0.90, 1.26), y: 14.8), Ledge(theta: (1.80, 2.16), y: 14.8), Ledge(theta: (2.70, 3.06), y: 14.8), Ledge(theta: (3.60, 3.96), y: 14.8), Ledge(theta: (4.50, 4.86), y: 14.8), Ledge(theta: (5.40, 5.76), y: 14.8),
+                ]),
+                DrumRing(y_band: (15.6, 18.2), omega: -0.13, children: [
+                    Ledge(theta: (0.45, 0.81), y: 17.2), Ledge(theta: (1.35, 1.71), y: 17.2), Ledge(theta: (2.25, 2.61), y: 17.2), Ledge(theta: (3.15, 3.51), y: 17.2), Ledge(theta: (4.05, 4.41), y: 17.2), Ledge(theta: (4.95, 5.31), y: 17.2), Ledge(theta: (5.85, 6.21), y: 17.2),
+                ]),
+                Ledge(theta: (1.72, 2.12), y: 19.8),
+                Prop(kind: ParryPylon, theta: 2.28, y: 23.4),
             ],
             anchors: [(1.0, 24.0)],
-            enemies: [(kind: Gargoyle, theta: 1.35, y: 17.6), (kind: Turret, theta: 0.5, y: 13.5)],
-            torches: [(0.36, 7.0), (1.35, 16.4), (0.40, 24.0)],
+            enemies: [(kind: Gargoyle, theta: 1.25, y: 16.6), (kind: Turret, theta: 0.5, y: 13.5)],
+            torches: [(0.36, 7.0), (1.97, 14.8), (1.92, 22.2)],
         )),
         (top: 54.0, shrine: -4.6, content: Procedural(
             seed: 501,
             gap: (3.0, 7.0), rise: (3.0, 5.2), width: (3.0, 5.0),
-            styles: [(Static, 2.4), (Phase, 2.6), (Slide, 1.4), (Pylon, 1.2), (Gear, 1.2), (Crumble, 1.4)],
+            styles: [(Static, 2.4), (Phase, 2.0), (Slide, 1.0), (Pylon, 1.0), (Gear, 0.8), (Crumble, 1.0)],
+            pieces: [(Window, 1.8), (Drum, 1.6), (Pylons, 1.0), (Seesaw, 0.4), (Vista, 0.4)],
+            extras: [(Bell, 0.16), (Roost, 0.12), (Ember, 0.05)],
             turn: 0.20, tempo: (3.4, 4.6),
             enemies: [(Halberdier, 1.8), (Gargoyle, 2.4), (Turret, 2.0)], enemy_every: 6.0,
             hazards: [(Arc, 0.34), (Spikes, 0.20)],
@@ -49,7 +78,9 @@
         (top: 83.0, content: Procedural(
             seed: 502,
             gap: (3.4, 7.6), rise: (3.2, 5.4), width: (2.8, 4.6),
-            styles: [(Static, 2.0), (Phase, 2.8), (Slide, 1.6), (Pylon, 1.4), (Gear, 1.4), (Lift, 1.4), (Crumble, 1.4)],
+            styles: [(Static, 2.0), (Phase, 2.2), (Slide, 1.0), (Pylon, 1.0), (Gear, 0.8), (Lift, 0.8), (Crumble, 1.0)],
+            pieces: [(Window, 1.8), (Drum, 1.6), (Pylons, 1.1), (Crane, 0.6), (Chains, 0.5)],
+            extras: [(Bell, 0.16), (Roost, 0.14), (Facade, 0.06), (Ember, 0.05)],
             turn: 0.18, tempo: (3.0, 4.2),
             enemies: [(Halberdier, 1.8), (Gargoyle, 2.4), (Turret, 2.2)], enemy_every: 5.5,
             hazards: [(Arc, 0.36), (Spikes, 0.22)],
@@ -57,7 +88,9 @@
         (top: 112.0, shrine: 4.6, content: Procedural(
             seed: 503,
             gap: (3.6, 7.8), rise: (3.4, 5.6), width: (2.7, 4.2),
-            styles: [(Static, 1.8), (Phase, 3.0), (Slide, 1.8), (Pylon, 1.4), (Gear, 1.4), (Lift, 1.4), (Shaft, 0.8), (Crumble, 1.6)],
+            styles: [(Static, 1.8), (Phase, 2.2), (Slide, 1.2), (Pylon, 1.0), (Gear, 0.9), (Lift, 0.8), (Shaft, 0.7), (Crumble, 1.0)],
+            pieces: [(Window, 1.8), (Drum, 1.6), (Pylons, 1.2), (Wheel, 0.5), (Cracked, 0.6)],
+            extras: [(Bell, 0.16), (Roost, 0.14), (Facade, 0.06), (Ember, 0.05)],
             turn: 0.18, tempo: (2.8, 4.0),
             enemies: [(Halberdier, 1.6), (Gargoyle, 2.4), (Turret, 2.4)], enemy_every: 5.0,
             hazards: [(Arc, 0.40), (Spikes, 0.24)],

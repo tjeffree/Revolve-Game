@@ -41,6 +41,18 @@ pub struct Canvas {
     pub px: Vec<[u8; 4]>,
 }
 
+impl Canvas {
+    /// Turn whatever has been drawn to weathered stone, eyes and all.
+    pub fn petrify(&mut self) {
+        for p in self.px.iter_mut().filter(|p| p[3] > 0) {
+            let light = (p[0] as u32 * 3 + p[1] as u32 * 5 + p[2] as u32 * 2) / 10;
+            let v = 34 + light * 92 / 255;
+            // Opaque, because lower alpha marks pixels that glow.
+            *p = [v as u8, (v + 2) as u8, (v + 9) as u8, 255];
+        }
+    }
+}
+
 pub fn add(a: P, b: P) -> P {
     (a.0 + b.0, a.1 + b.1)
 }

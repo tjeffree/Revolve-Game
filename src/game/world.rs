@@ -8,6 +8,7 @@ use crate::game::loadout::{Loadout, Offer};
 use crate::game::physics::play_radius;
 use crate::game::platforms::HazardKind;
 use crate::game::player::{Intent, MoveEvent, Player, TechSet};
+use crate::game::props::{PropKind, Struck};
 use crate::game::stage::{EnemyKind, Stage};
 use crate::math::cylindrical::delta_theta;
 use crate::math::rng::Rng;
@@ -53,6 +54,10 @@ pub enum EventKind {
     Shockwave(f32),
     Healed,
     ShrineTaken,
+    /// The architecture took a blow.
+    Struck(Struck),
+    /// A sleeping gargoyle tore itself off the wall.
+    Awake,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,21 +196,66 @@ impl World {
         );
         for m in moves {
             self.emit(EventKind::Move(m));
-            if m == MoveEvent::SlamLand {
-                self.slam_impact();
+            self.disturb(m);
+        }
+        if let Some(id) = self.player.ground {
+            let (theta, impact) = (self.player.body.theta, self.player.impact);
+            if self.stage.course.press(id, theta, impact) {
+                self.emit(EventKind::Crack);
             }
         }
-        if let Some(id) = self.player.ground
-            && self.stage.course.press(id)
-        {
-            self.emit(EventKind::Crack);
-        }
+        self.gather_embers();
 
         self.track_safe_ground();
         self.step_combat(&intent, dt);
         self.check_hazards();
         self.advance_rising(dt);
         self.check_gate();
+    }
+
+    /// What the player's own movement does to the architecture.
+    fn disturb(&mut self, m: MoveEvent) {
+        let body = self.player.body;
+        let r = play_radius(&self.stage.profile, body.y);
+        self.stage.course.react(m, &body, r);
+        match m {
+            MoveEvent::SlamLand => self.slam_impact(),
+            MoveEvent::PylonDash(_) => self.hitstop = self.hitstop.max(0.05),
+            _ => {}
+        }
+    }
+
+    /// Standing in front of a crypt door.
+    pub fn door_in_reach(&self) -> bool {
+        let b = &self.player.body;
+        let r = |y: f32| play_radius(&self.stage.profile, y);
+        self.player.ground.is_some()
+            && self
+                .stage
+                .course
+                .touching(&b.aabb(r(b.y)), r, |p| {
+                    matches!(p.kind, PropKind::Door { .. })
+                })
+                .is_some()
+    }
+
+    fn gather_embers(&mut self) {
+        let profile = &self.stage.profile;
+        let me = self
+            .player
+            .body
+            .aabb(play_radius(profile, self.player.body.y));
+        let r = |y: f32| play_radius(profile, y);
+        let found = self
+            .stage
+            .course
+            .touching(&me, r, |p| p.kind == PropKind::Ember);
+        if let Some(i) = found {
+            self.stage.course.props[i].used = true;
+            self.hull = (self.hull + 1).min(self.max_hull);
+            self.fight.ammo = self.loadout.max_ammo();
+            self.emit(EventKind::Healed);
+        }
     }
 
     fn track_safe_ground(&mut self) {
@@ -279,7 +329,7 @@ impl World {
                 .find(|p| p.is_stable() && p.home.y_max > self.rising_y + 2.0);
             if let Some(p) = spot {
                 y = p.home.y_max;
-                if !p.home.is_full_ring() {
+                if !p.terrace {
                     theta = p.home.theta;
                 }
             }
@@ -324,6 +374,7 @@ mod tests {
     use super::*;
     use crate::engine::timestep::SIM_DT;
     use crate::game::autopilot::Autopilot;
+    use crate::game::props::Prop;
     use crate::game::stage::{expand, stage_def, tech_through};
 
     fn world(index: usize) -> World {
@@ -360,6 +411,116 @@ mod tests {
         }
         // The slag stops below the summit but must reach the ground floor.
         assert!(w.hull < BASE_HULL, "the rising slag never arrived");
+    }
+
+    /// Ground-floor world with the given props standing round theta 3.
+    fn yard(index: usize, props: Vec<Prop>) -> World {
+        let mut w = world(index);
+        w.enemies.clear();
+        w.stage.def.rising.delay = 1e9;
+        w.stage.course.props = props;
+        w.player.place(3.0, 0.0);
+        for _ in 0..10 {
+            w.step(&Intent::default(), SIM_DT);
+        }
+        w
+    }
+
+    fn saw(w: &World, k: EventKind) -> bool {
+        w.events.iter().any(|e| e.kind == k)
+    }
+
+    #[test]
+    fn a_blade_rings_bells_and_a_pogo_bounces_off_them() {
+        let bell = PropKind::Bell {
+            arc: 6.0,
+            freeze: 3.0,
+        };
+        let r = 17.0;
+        let mut w = yard(0, vec![Prop::new(bell, 3.0 + 1.2 / r, 1.0)]);
+        let strike = Intent {
+            attack_pressed: true,
+            ..Default::default()
+        };
+        w.step(&strike, SIM_DT);
+        for _ in 0..40 {
+            w.step(&Intent::default(), SIM_DT);
+        }
+        assert!(saw(&w, EventKind::Struck(Struck::Bell)));
+        assert!(!w.stage.course.waves.is_empty() || w.stage.course.props[0].sway != 0.0);
+        // Falling onto it blade first throws you back up.
+        let mut w = yard(0, vec![Prop::new(bell, 3.0, 2.0)]);
+        w.player.place(3.0, 4.6);
+        w.step(&Intent { y: -1.0, ..strike }, SIM_DT);
+        let mut up: f32 = 0.0;
+        for _ in 0..60 {
+            w.step(&Intent::default(), SIM_DT);
+            up = up.max(w.player.body.vy);
+        }
+        assert!(up > 10.0, "no bounce: {up}");
+    }
+
+    #[test]
+    fn embers_mend_one_plate_once() {
+        let mut w = yard(0, vec![Prop::new(PropKind::Ember, 3.0 + 1.5 / 17.0, 0.8)]);
+        w.hull = 2;
+        for _ in 0..60 {
+            w.step(
+                &Intent {
+                    x: 1.0,
+                    ..Default::default()
+                },
+                SIM_DT,
+            );
+        }
+        assert_eq!(w.hull, 3);
+        assert!(w.stage.course.props[0].used);
+    }
+
+    #[test]
+    fn a_turret_can_be_baited_into_opening_a_facade() {
+        let wall = PropKind::Facade { half: 1.5, h: 5.0 };
+        let mut w = yard(0, vec![Prop::new(wall, 3.0 + 4.0 / 17.0, 0.0)]);
+        w.shots.push(crate::game::combat::Shot::hostile(
+            3.0 + 9.0 / 17.0,
+            1.2,
+            -9.0,
+            0.0,
+        ));
+        for _ in 0..80 {
+            w.step(&Intent::default(), SIM_DT);
+        }
+        assert!(saw(&w, EventKind::Struck(Struck::Shattered)));
+        assert!(w.shots.is_empty(), "the bolt is spent on it");
+        assert_eq!(w.hull, w.max_hull);
+    }
+
+    #[test]
+    fn sleeping_gargoyles_wake_only_when_approached() {
+        use crate::game::enemies::Mood;
+        let mut w = yard(0, vec![]);
+        let spawn = crate::game::stage::EnemySpawn {
+            kind: EnemyKind::Gargoyle,
+            theta: 3.0 + 12.0 / 17.0,
+            y: 2.0,
+            asleep: Some(6.0),
+        };
+        w.enemies = vec![Enemy::spawn(&spawn, 0, &w.stage.course, &w.stage.profile)];
+        for _ in 0..240 {
+            w.step(&Intent::default(), SIM_DT);
+        }
+        assert!(w.enemies[0].asleep.is_some() && w.enemies[0].mood == Mood::Idle);
+        for _ in 0..90 {
+            w.step(
+                &Intent {
+                    x: 1.0,
+                    ..Default::default()
+                },
+                SIM_DT,
+            );
+        }
+        assert!(saw(&w, EventKind::Awake));
+        assert!(w.enemies[0].asleep.is_none());
     }
 
     #[test]

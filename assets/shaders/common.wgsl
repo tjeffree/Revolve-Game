@@ -18,9 +18,12 @@ struct Globals {
     stone_a: vec4<f32>,   // rgb, block columns around the tower
     stone_b: vec4<f32>,   // rgb, wetness
     metal: vec4<f32>,     // rgb, rust amount
-    accent: vec4<f32>,    // rgb, -
+    accent: vec4<f32>,    // rgb, bearing of the moon
     accent2: vec4<f32>,   // rgb, -
     player: vec4<f32>,    // world position, visibility
+    skin: vec4<f32>,      // bearing of the first wall skin, threshold, kinds
+    cloud_y: vec4<f32>,   // heights of up to three cloud decks
+    cloud_d: vec4<f32>,   // and their densities
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -72,6 +75,38 @@ fn fbm(p0: vec3<f32>, octaves: i32) -> f32 {
         amp *= 0.5;
     }
     return sum;
+}
+
+// Cloud decks crossed by a ray before `tmax`: premultiplied colour and cover.
+// They ring the tower at a distance, so they never drift between the camera
+// and the climb: you rise through a clearing and look down on them.
+fn cloud_decks(origin: vec3<f32>, dir: vec3<f32>, tmax: f32) -> vec4<f32> {
+    var out = vec4<f32>(0.0);
+    let time = g.cam_pos.w;
+    for (var i = 0; i < 3; i++) {
+        let density = g.cloud_d[i];
+        if (density <= 0.0 || abs(dir.y) < 1e-3) { continue; }
+        let t = (g.cloud_y[i] - origin.y) / dir.y;
+        if (t <= 0.0 || t > tmax) { continue; }
+        let p = origin.xz + dir.xz * t;
+        let away = length(p);
+        let q = vec3<f32>(p * 0.030 + vec2<f32>(time * 0.010, time * 0.006), f32(i) * 9.0 + time * 0.012);
+        // Detail finer than a pixel turns to an even haze with distance.
+        let billow = mix(fbm(q + fbm(q * 2.3, 2) * 0.5, 4), 0.50, smoothstep(70.0, 210.0, t));
+        var a = smoothstep(0.34, 0.66, billow) * density;
+        a *= smoothstep(g.cam_cyl.z + 6.0, g.cam_cyl.z + 26.0, away);
+        a *= exp(-pow(t * 0.0052, 2.0));
+        // Thins out where it meets something solid, instead of cutting it.
+        a *= clamp((tmax - t) * 0.06, 0.0, 1.0);
+        // Pale on top where the moon reaches, dark and warm underneath.
+        let above = step(g.cloud_y[i], origin.y);
+        let lit = g.key_color.rgb * (0.05 + 0.13 * billow) * g.key_dir.w * 0.5;
+        let under = g.fog.rgb * 1.3 + g.abyss.rgb * 0.035;
+        var c = mix(under, g.fog.rgb * 1.4 + lit, above);
+        c += g.amb_up.w * vec3<f32>(0.4, 0.55, 0.9) * billow * 0.5;
+        out = vec4<f32>(out.rgb + c * a * (1.0 - out.a), out.a + a * (1.0 - out.a));
+    }
+    return out;
 }
 
 // Distance fog that starts just behind the play surface so gameplay stays

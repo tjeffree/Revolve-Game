@@ -13,6 +13,7 @@ use crate::engine::ui::{Align, FontId, Rect, UiBatch};
 use crate::game::autopilot::Autopilot;
 use crate::game::loadout::Offer;
 use crate::game::player::{Intent, MoveEvent, Tech};
+use crate::game::props::Struck;
 use crate::game::scene::Scene;
 use crate::game::stage::{self, STAGE_COUNT, Stage};
 use crate::game::stage_view::{self, StageView};
@@ -20,6 +21,7 @@ use crate::game::world::{Event, EventKind, Outcome, World};
 use crate::math::{approach, damp};
 use crate::state::{GameState, StateMachine};
 use crate::ui::hud::Hud;
+use crate::ui::lessons::{Tutor, moves};
 use crate::ui::loading::{self, LoadingInfo};
 use crate::ui::screens::{self, Choice, Summary};
 use crate::ui::settings::SettingsScreen;
@@ -110,6 +112,7 @@ pub struct App {
     /// Shrine whose offers are on screen; the climb waits meanwhile.
     communing: Option<usize>,
     hud: Hud,
+    tutor: Tutor,
     session: Option<Session>,
     job: Option<LoadJob>,
     info: Option<LoadingInfo>,
@@ -167,6 +170,7 @@ impl App {
             settings_screen: SettingsScreen::default(),
             communing: None,
             hud: Hud::default(),
+            tutor: Tutor::default(),
             session: None,
             job: None,
             info: None,
@@ -340,6 +344,7 @@ impl App {
                 for t in &def.unlocks {
                     self.hud.toast(t.name(), t.hint());
                 }
+                self.tutor = Tutor::new(index, &def.unlocks, &self.progress.learned);
                 self.bot = self
                     .options
                     .autoplay
@@ -643,7 +648,9 @@ impl App {
             GameState::StratumClear => screens::clear(ui, m, &input, sum, dt),
             _ => {
                 let name = &self.strata[self.current.0].1;
-                screens::pause(ui, m, &input, name, dt)
+                let known = self.session.as_ref().map(|s| moves(&s.world.tech));
+                let cap = |a| self.input.cap(a);
+                screens::pause(ui, m, &input, name, (&known.unwrap_or_default(), &cap), dt)
             }
         };
         if let Some(c) = choice {
@@ -763,6 +770,19 @@ impl App {
         let frame = s.scene.draw(&s.world, alpha, aspect);
         let key = self.input.label(Action::Interact);
         self.hud.draw(&mut self.ui, &s.world, &key);
+        // The bot's moves teach the player nothing.
+        if self.bot.is_none() {
+            let done = self.tutor.update(&s.world, &events, dt);
+            if !done.is_empty() {
+                self.progress.learned.extend(done);
+                self.store.save_progress(&self.progress);
+            }
+            // Shrine and door prompts sit in the same place and matter more.
+            let busy = s.world.shrine_in_reach().is_some() || s.world.door_in_reach();
+            if !busy && s.world.outcome.is_none() {
+                self.tutor.draw(&mut self.ui, &|a| self.input.cap(a));
+            }
+        }
 
         // Music tightens as the hazard closes and the summit nears.
         let w = &s.world;
@@ -895,6 +915,21 @@ fn sound(audio: &mut AudioEngine, w: &World, e: &Event) {
             MoveEvent::SlamStart => (Cue::Slash, 0.7),
             MoveEvent::SlamLand => (Cue::Slam, 1.0),
             MoveEvent::Footstep => (Cue::Step, 0.7),
+            MoveEvent::Thrown(_) => (Cue::Burst, 0.9),
+            MoveEvent::ChainJump(_) => (Cue::ChainOff, 0.9),
+            MoveEvent::Warp(_) => (Cue::Glass, 0.9),
+            MoveEvent::PylonDash(_) => (Cue::Block, 0.9),
+            MoveEvent::EnterCrypt => (Cue::Gears, 0.8),
+            MoveEvent::LeaveCrypt => (Cue::Gears, 0.5),
+        },
+        EventKind::Awake => (Cue::Shatter, 0.6),
+        EventKind::Struck(s) => match s {
+            Struck::Bell => (Cue::Bell, 1.0),
+            Struck::Pylon => (Cue::Block, 0.9),
+            Struck::Chain => (Cue::ChainOn, 0.6),
+            Struck::Shattered => (Cue::Shatter, 1.0),
+            Struck::PinHit => (Cue::Hit, 0.7),
+            Struck::PinSheared => (Cue::Gears, 1.0),
         },
         EventKind::Crack => (Cue::Crack, 0.8),
         EventKind::Collapse => (Cue::Collapse, 0.7),
@@ -1175,6 +1210,28 @@ mod tests {
         r.0.input.lost = true;
         r.frames(1);
         assert_eq!(r.0.state(), GameState::Paused);
+    }
+
+    #[test]
+    fn lessons_are_remembered_between_climbs() {
+        use crate::ui::lessons::Lesson;
+        let mut r = Rig::new();
+        r.0.goto(Shot::Play, 1);
+        r.frames(90);
+        assert_eq!(r.0.tutor.current(), Some(Lesson::DoubleJump));
+        for _ in 0..2 {
+            r.0.input.key(KeyCode::Space, Pressed, false);
+            r.frames(14);
+            r.0.input.key(KeyCode::Space, Released, false);
+            r.frames(2);
+        }
+        assert!(r.0.progress.learned.contains(&Lesson::DoubleJump));
+        r.0.pause();
+        r.0.choose(Choice::Restart);
+        r.frames(3);
+        r.until(GameState::Playing);
+        r.frames(90);
+        assert_eq!(r.0.tutor.current(), Some(Lesson::HeavySlam));
     }
 
     #[test]

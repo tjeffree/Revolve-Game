@@ -8,22 +8,25 @@
 //! re-rolls the seed if not.
 
 use crate::engine::frame::Palette;
-use crate::game::architecture::Decor;
+use crate::game::architecture::{Decor, Masonry};
 use crate::game::autopilot;
+use crate::game::features::{Builder, Drum, Hoist, TowerFeature};
+use crate::game::horizon::{HorizonTower, SkyDef};
 use crate::game::physics::play_radius;
+use crate::game::pieces::{Cursor, Extra, PieceKind};
 use crate::game::platforms::{Anchor, Course, Hazard, HazardKind, Platform, PlatformKind};
-use crate::game::player::{Tech, TechSet};
 #[cfg(test)]
-use crate::math::cylindrical::delta_theta;
-use crate::math::cylindrical::{CylAabb, TowerProfile, wrap_theta};
+use crate::game::platforms::{Look, Sweep};
+use crate::game::player::{Tech, TechSet};
+use crate::math::cylindrical::{CylAabb, TowerProfile, delta_theta, wrap_theta};
 use crate::math::rng::Rng;
-use glam::Vec3;
+use glam::{Vec3, Vec4};
 use serde::Deserialize;
-use std::f32::consts::TAU;
+use std::f32::consts::{PI, TAU};
 
 type Rgb = (f32, f32, f32);
 
-const LEDGE_THICKNESS: f32 = 0.5;
+pub const LEDGE_THICKNESS: f32 = 0.5;
 /// Clear width between the two walls of a wall-jump shaft.
 const SHAFT_GAP: f32 = 3.3;
 
@@ -73,6 +76,7 @@ impl PaletteDef {
             key_strength: self.key_strength,
             ambient_up: v(self.ambient_up),
             ambient_down: v(self.ambient_down),
+            ..Default::default()
         }
     }
 }
@@ -143,6 +147,9 @@ pub struct EnemySpawn {
     pub kind: EnemyKind,
     pub theta: f32,
     pub y: f32,
+    /// Sits as a statue until the player is within this many metres.
+    #[serde(default)]
+    pub asleep: Option<f32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
@@ -170,6 +177,12 @@ pub struct BandDef {
     width: (f32, f32),
     /// Weighted ledge styles.
     styles: Vec<(LedgeStyle, f32)>,
+    /// Weighted set-pieces, drawn from the same hat as the styles.
+    #[serde(default)]
+    pieces: Vec<(PieceKind, f32)>,
+    /// Chance of each extra on each ordinary ledge.
+    #[serde(default)]
+    extras: Vec<(Extra, f32)>,
     /// Chance per step of reversing direction around the tower.
     turn: f32,
     /// Oscillation period range for moving ledges.
@@ -190,6 +203,11 @@ fn enemy_spacing() -> f32 {
 #[derive(Debug, Clone, Deserialize)]
 pub enum Section {
     Authored {
+        /// Everything the section is built from, in climbing order.
+        #[serde(default)]
+        features: Vec<TowerFeature>,
+        /// Shorthand for plain ledges; laid down before the features.
+        #[serde(default)]
         platforms: Vec<PlatformDef>,
         #[serde(default)]
         hazards: Vec<HazardDef>,
@@ -224,6 +242,13 @@ pub struct StageDef {
     pub lore: Vec<String>,
     pub palette: PaletteDef,
     pub decor: Decor,
+    #[serde(default)]
+    pub masonry: Masonry,
+    #[serde(default)]
+    pub sky: SkyDef,
+    /// Sister towers standing round this one.
+    #[serde(default)]
+    pub horizon: Vec<HorizonTower>,
     pub profile: Vec<(f32, f32)>,
     pub rising: RisingDef,
     pub sections: Vec<SectionDef>,
@@ -244,11 +269,35 @@ impl StageDef {
         if def.lore.is_empty() {
             return Err("a stage needs at least one lore fragment".into());
         }
+        // Catch broken portal links here rather than halfway up a climb.
+        let profile = TowerProfile::new(def.profile.clone());
+        for s in &def.sections {
+            if let Section::Authored { features, .. } = &s.content {
+                let mut b = Builder::new(&profile);
+                features.iter().for_each(|f| b.feature(f, 0.0));
+                b.resolve()?;
+            }
+        }
         Ok(def)
     }
 
     pub fn height(&self) -> f32 {
         self.sections.last().map_or(0.0, |s| s.top)
+    }
+
+    /// The palette, with everything about the walls and sky that the shaders
+    /// need to know.
+    fn look(&self) -> Palette {
+        let mut p = self.palette.resolve();
+        let m = &self.masonry;
+        let threshold = if m.blend > 0.0 { 1.0 - m.blend } else { 9.0 };
+        let (a, b) = m.skins;
+        p.skin = Vec4::new(m.faces, threshold, a as u32 as f32, b as u32 as f32);
+        for (i, (y, density)) in self.sky.clouds.iter().take(3).enumerate() {
+            (p.cloud_y[i], p.cloud_d[i]) = (*y, *density);
+        }
+        p.moon = self.sky.moon;
+        p
     }
 }
 
@@ -324,6 +373,9 @@ pub struct Stage {
     /// Angle of the exit gate on the summit terrace.
     pub gate: f32,
     pub torches: Vec<(f32, f32)>,
+    /// Turning bands of wall, and the great wheels and hoists on it.
+    pub drums: Vec<Drum>,
+    pub hoists: Vec<Hoist>,
 }
 
 impl Stage {
@@ -334,6 +386,33 @@ impl Stage {
     }
 }
 
+impl Stage {
+    /// Prove the critical path with the bot. Where stone gets in the way of a
+    /// hop, open it up into grates and try again.
+    pub fn prove(&mut self, tech: &TechSet, progress: &dyn Fn(f32)) -> Result<(), usize> {
+        loop {
+            match autopilot::verify(self, tech, progress) {
+                Err(step) if self.open_up(step as u32) => {}
+                other => return other,
+            }
+        }
+    }
+
+    /// Turn stone ledges around route step `step` into grates. Returns false
+    /// if there were none left to open.
+    fn open_up(&mut self, step: u32) -> bool {
+        let near = |r: Option<u32>| r.is_some_and(|r| r + 3 > step && r <= step + 1);
+        let mut any = false;
+        for p in &mut self.course.platforms {
+            if p.solid && !p.is_wall() && !p.terrace && near(p.route) {
+                p.solid = false;
+                any = true;
+            }
+        }
+        any
+    }
+}
+
 /// Expand stage `index`. Re-rolls procedural sections until the autopilot can
 /// climb the whole thing. `progress` receives 0..1.
 pub fn load(index: usize, seed: u64, progress: &dyn Fn(f32)) -> Stage {
@@ -341,7 +420,7 @@ pub fn load(index: usize, seed: u64, progress: &dyn Fn(f32)) -> Stage {
     let tech = tech_through(index);
     let mut stage = expand(index, &def, seed);
     for attempt in 0..16u64 {
-        match autopilot::verify(&stage, &tech, &|p| progress(p * 0.95)) {
+        match stage.prove(&tech, &|p| progress(p * 0.95)) {
             Ok(()) => return stage,
             Err(step) => {
                 log::warn!(
@@ -356,56 +435,171 @@ pub fn load(index: usize, seed: u64, progress: &dyn Fn(f32)) -> Stage {
     stage
 }
 
-struct Builder<'a> {
-    profile: &'a TowerProfile,
-    platforms: Vec<Platform>,
-    hazards: Vec<Hazard>,
-    anchors: Vec<Anchor>,
-    spawns: Vec<EnemySpawn>,
-    torches: Vec<(f32, f32)>,
-    route: u32,
-}
-
 impl Builder<'_> {
-    fn add(&mut self, kind: PlatformKind, aabb: CylAabb, on_route: bool) {
-        let mut p = Platform::new(kind, aabb);
-        p.route = on_route.then_some(self.route);
-        self.platforms.push(p);
-    }
-
-    fn terrace(&mut self, y: f32) {
-        self.add(
-            PlatformKind::Static,
-            CylAabb::from_arc(0.0, TAU, y - 0.6, y),
-            true,
-        );
+    /// A stone floor right round the tower, with a grated hatch where the
+    /// route comes up through it.
+    fn terrace(&mut self, y: f32, hatch: Hatch) {
+        let (y0, r) = (y - 0.6, play_radius(self.profile, y));
+        let first = self.platforms.len();
+        match hatch {
+            Hatch::None | Hatch::Everywhere => {
+                self.add(
+                    PlatformKind::Static,
+                    CylAabb::from_arc(0.0, TAU, y0, y),
+                    true,
+                );
+                self.platforms[first].solid = hatch == Hatch::None;
+            }
+            Hatch::At { theta, half } => {
+                let h = half / r;
+                let grate = CylAabb::new(theta, h, y0, y);
+                let stone = CylAabb::new(theta + PI, PI - h, y0, y);
+                self.add(PlatformKind::Static, grate, true);
+                self.add(PlatformKind::Static, stone, true);
+                self.platforms[first + 1].solid = true;
+            }
+        }
+        for p in &mut self.platforms[first..] {
+            p.terrace = true;
+        }
         self.route += 1;
-        let r = play_radius(self.profile, y);
         let n = (r * TAU / 13.0).round() as u32;
         self.torches
             .extend((0..n).map(|i| (TAU * (i as f32 + 0.5) / n as f32, y + 2.4)));
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Hatch {
+    /// The ground floor: nothing comes up from below.
+    None,
+    At {
+        theta: f32,
+        /// Half width in metres.
+        half: f32,
+    },
+    /// Above a gear ring, which may deliver the player anywhere.
+    Everywhere,
+}
+
+/// Metres a platform strays sideways from its rest position.
+fn sway(p: &Platform, r: f32) -> f32 {
+    match p.kind {
+        PlatformKind::Slide { amp, .. } => amp * r,
+        PlatformKind::Orbit { rx, .. } => rx * r,
+        _ => 0.0,
+    }
+}
+
+/// Decide which ledges are solid stone. A ledge may only block from below when
+/// there is always clear air beside it to jump up through; anything that must
+/// be entered from underneath stays an open grate.
+fn lay_stone(platforms: &mut [Platform], profile: &TowerProfile) {
+    /// Clear width needed beside a stone ledge, in metres.
+    const CLEARANCE: f32 = 1.0;
+    /// Highest a leap can carry a head above the ledge it started from.
+    const OVERHANG: f32 = 5.4;
+    let all: Vec<Platform> = platforms.to_vec();
+    let steps = |p: &Platform, by: i64| p.route.map(|r| r as i64 + by);
+    for p in platforms
+        .iter_mut()
+        .filter(|p| p.is_stable() && !p.terrace && p.rise() == 0.0)
+    {
+        let top = p.home.y_max;
+        let r = play_radius(profile, top);
+        let clear = all.iter().filter(|q| q.home != p.home).all(|q| {
+            let below = top - q.home.y_max;
+            if q.terrace || !(0.3..OVERHANG).contains(&below) {
+                return true;
+            }
+            // Gear segments pass everywhere on their ring.
+            if q.turns() {
+                return false;
+            }
+            gap_between(profile, &p.home, &q.home) - sway(q, r) >= CLEARANCE
+        });
+        // Long pylon swings may arrive from any direction, including below.
+        let swung_to = all.iter().any(|q| {
+            q.route.is_some()
+                && q.route.map(i64::from) == steps(p, -1)
+                && !q.terrace
+                && gap_between(profile, &p.home, &q.home) > 7.0
+        });
+        p.solid = clear && !swung_to;
+    }
+}
+
+/// Where the route arrives under a floor at `top`, and the opening it needs.
+///
+/// The hatch spans every hop whose arc would otherwise end against the floor's
+/// underside: the last ledge always, and each hop before it that lands too
+/// close to the stone to fit a jump beneath.
+fn way_up(platforms: &[Platform], profile: &TowerProfile, top: f32) -> (f32, Hatch) {
+    /// A hop needs this much between its landing and the floor above: the
+    /// floor itself, headroom, the player, and the top of the jump's arc.
+    const JUMP_ROOM: f32 = 3.4;
+    /// How much of the ledge a hop starts from is left open to the sky.
+    const RUN_UP: f32 = 1.5;
+    const MARGIN: f32 = 1.3;
+    let r = play_radius(profile, top);
+    let mut route = platforms.iter().rev().filter(|p| p.route.is_some());
+    let Some(last) = route.next() else {
+        return (0.0, Hatch::Everywhere);
+    };
+
+    let arrival = last.home.theta;
+    if last.turns() {
+        return (arrival, Hatch::Everywhere);
+    }
+    // Extent in metres either side of the last ledge's centre.
+    let reach = |p: &Platform| p.home.half_theta * r + sway(p, r);
+    let (mut lo, mut hi) = (-reach(last) - MARGIN, reach(last) + MARGIN);
+    let mut landing = last;
+    for from in route {
+        let tight = landing.home.y_max > top - JUMP_ROOM;
+        if !tight || from.terrace {
+            break;
+        }
+        if from.turns() {
+            return (arrival, Hatch::Everywhere);
+        }
+        let c = delta_theta(arrival, from.home.theta) * r;
+        // Open the whole ledge if it is tight too, else just its near end.
+        let (mut a, mut b) = (c - reach(from), c + reach(from));
+        if from.home.y_max > top - JUMP_ROOM {
+            (a, b) = (a - MARGIN, b + MARGIN);
+        } else if c >= 0.0 {
+            b = b.min(a + RUN_UP);
+        } else {
+            a = a.max(b - RUN_UP);
+        }
+        lo = lo.min(a);
+        hi = hi.max(b);
+        landing = from;
+    }
+    let half = (hi - lo) * 0.5;
+    if half > PI * r * 0.8 {
+        return (arrival, Hatch::Everywhere);
+    }
+    let hatch = Hatch::At {
+        theta: wrap_theta(arrival + (lo + hi) * 0.5 / r),
+        half: half.max(2.6),
+    };
+    (arrival, hatch)
+}
+
 /// Deterministically expand a stage definition; no climbability guarantee.
 pub fn expand(index: usize, def: &StageDef, seed: u64) -> Stage {
     let profile = TowerProfile::new(def.profile.clone());
-    let mut b = Builder {
-        profile: &profile,
-        platforms: vec![],
-        hazards: vec![],
-        anchors: vec![],
-        spawns: vec![],
-        torches: vec![],
-        route: 0,
-    };
+    let mut b = Builder::new(&profile);
     let mut shrines = vec![];
     let mut gate = 0.0;
-    b.terrace(0.0);
+    b.terrace(0.0, Hatch::None);
     let mut floor = 0.0;
     for (i, s) in def.sections.iter().enumerate() {
         match &s.content {
             Section::Authored {
+                features,
                 platforms,
                 hazards,
                 anchors,
@@ -420,6 +614,10 @@ pub fn expand(index: usize, def: &StageDef, seed: u64) -> Stage {
                         b.route += 1;
                     }
                 }
+                features.iter().for_each(|f| b.feature(f, 0.0));
+                if let Err(e) = b.resolve() {
+                    log::error!("{}: {e}", def.name);
+                }
                 b.hazards.extend(hazards.iter().map(|h| Hazard {
                     kind: h.kind,
                     aabb: CylAabb::from_arc(h.start, h.end, h.y, h.y + h.h),
@@ -428,7 +626,7 @@ pub fn expand(index: usize, def: &StageDef, seed: u64) -> Stage {
                     offset: h.offset,
                 }));
                 b.anchors
-                    .extend(anchors.iter().map(|&(theta, y)| Anchor { theta, y }));
+                    .extend(anchors.iter().map(|&(theta, y)| Anchor::fixed(theta, y)));
                 b.spawns.extend(enemies.iter().copied());
                 b.torches.extend(torches.iter().copied());
             }
@@ -438,13 +636,8 @@ pub fn expand(index: usize, def: &StageDef, seed: u64) -> Stage {
             }
         }
         // Where the critical path meets the terrace.
-        let arrival = b
-            .platforms
-            .iter()
-            .rev()
-            .find(|p| p.route.is_some())
-            .map_or(0.0, |p| p.home.theta);
-        b.terrace(s.top);
+        let (arrival, hatch) = way_up(&b.platforms, &profile, s.top);
+        b.terrace(s.top, hatch);
         if let Some(offset) = s.shrine {
             shrines.push(Shrine {
                 theta: wrap_theta(arrival + offset / play_radius(&profile, s.top)),
@@ -454,21 +647,48 @@ pub fn expand(index: usize, def: &StageDef, seed: u64) -> Stage {
         floor = s.top;
         gate = wrap_theta(arrival - 4.5 / play_radius(&profile, s.top));
     }
-    let course = Course::new(b.platforms, b.hazards, b.anchors);
+    lay_stone(&mut b.platforms, &profile);
+    let course = Course::new(b.platforms, b.hazards, b.anchors).with_props(b.props);
     let (spawns, torches) = (b.spawns, b.torches);
+    let (drums, hoists) = (b.drums, b.hoists);
     Stage {
         index,
         gate,
-        palette: def.palette.resolve(),
+        palette: def.look(),
         height: def.height(),
         seed,
         course,
         spawns,
         shrines,
         torches,
+        drums,
+        hoists,
         profile,
         def: def.clone(),
     }
+}
+
+/// A short stage of stratum `index` built around one kind of set-piece.
+#[cfg(test)]
+pub fn trial(index: usize, piece: PieceKind, seed: u64) -> Stage {
+    let mut def = stage_def(index);
+    let mut band = def
+        .sections
+        .iter()
+        .find_map(|s| match &s.content {
+            Section::Procedural(b) => Some(b.clone()),
+            _ => None,
+        })
+        .expect("every stage has a generated section");
+    band.styles = vec![(LedgeStyle::Static, 0.02)];
+    band.pieces = vec![(piece, 1.0)];
+    (band.extras, band.hazards) = (vec![], vec![]);
+    def.sections = vec![SectionDef {
+        top: 30.0,
+        shrine: None,
+        content: Section::Procedural(band),
+    }];
+    expand(index, &def, seed)
 }
 
 fn pick<T: Copy>(rng: &mut Rng, items: &[(T, f32)]) -> Option<T> {
@@ -490,9 +710,42 @@ fn generate(b: &mut Builder, band: &BandDef, floor: f32, top: f32, mut rng: Rng)
     let mut half = 2.0;
     let mut dir = rng.sign();
     let mut last = LedgeStyle::Static;
+    let mut last_piece = None;
     let mut next_enemy = floor + band.enemy_every * rng.range(0.7, 1.2);
+    let weigh = |w: f32, v: &[f32]| w / (w + v.iter().sum::<f32>()).max(1e-3);
+    let styles: Vec<f32> = band.styles.iter().map(|s| s.1).collect();
+    let piece_share = weigh(band.pieces.iter().map(|p| p.1).sum(), &styles);
 
     while top - y > band.rise.1 {
+        let hurried = last == LedgeStyle::Crumble || last_piece == Some(PieceKind::Cracked);
+        let piece = (rng.chance(piece_share))
+            .then(|| {
+                let fits =
+                    |p: PieceKind| Some(p) != last_piece && p.fits(top - y, y == floor, hurried);
+                pick_piece(&mut rng, &band.pieces, fits)
+            })
+            .flatten();
+        if let Some(piece) = piece {
+            if rng.chance(band.turn) {
+                dir = -dir;
+            }
+            let at = Cursor { theta, y, half };
+            let jump = (
+                rng.range(band.gap.0, band.gap.1),
+                rng.range(band.rise.0, band.rise.1),
+            );
+            let end = piece.build(b, at, dir, jump, &mut rng);
+            (theta, y, half) = (end.theta, end.y, end.half);
+            (last, last_piece) = (LedgeStyle::Static, Some(piece));
+            if rng.chance(0.55) {
+                b.torches.push((theta, y + 2.3));
+            }
+            if half > 1.4 && piece != PieceKind::Vista {
+                hang_extras(b, band, end, top - y, &mut rng);
+            }
+            continue;
+        }
+        last_piece = None;
         // Never repeat a gimmick twice; it keeps the rhythm readable.
         let mut style = pick(&mut rng, &band.styles).unwrap_or(LedgeStyle::Static);
         if style == last && style != LedgeStyle::Static {
@@ -605,10 +858,8 @@ fn generate(b: &mut Builder, band: &BandDef, floor: f32, top: f32, mut rng: Rng)
             LedgeStyle::Pylon => {
                 b.add(PlatformKind::Static, ledge(theta, y), true);
                 let mid = prev.0 + dir * (prev.2 + gap * 0.52) / r;
-                b.anchors.push(Anchor {
-                    theta: wrap_theta(mid),
-                    y: prev.1 + rng.range(6.6, 7.6),
-                });
+                b.anchors
+                    .push(Anchor::fixed(mid, prev.1 + rng.range(6.6, 7.6)));
             }
         }
         b.route += 1;
@@ -625,6 +876,30 @@ fn generate(b: &mut Builder, band: &BandDef, floor: f32, top: f32, mut rng: Rng)
             (theta, y, half, r),
             &mut next_enemy,
         );
+        if style == LedgeStyle::Static && half > 1.4 {
+            let at = Cursor { theta, y, half };
+            hang_extras(b, band, at, top - y, &mut rng);
+        }
+    }
+}
+
+/// Draw one of the set-pieces that suit this spot.
+fn pick_piece(
+    rng: &mut Rng,
+    pieces: &[(PieceKind, f32)],
+    suits: impl Fn(PieceKind) -> bool,
+) -> Option<PieceKind> {
+    let fits: Vec<_> = pieces.iter().filter(|(p, _)| suits(*p)).copied().collect();
+    pick(rng, &fits)
+}
+
+/// At most one extra per ledge, so none of them gets in another's way.
+fn hang_extras(b: &mut Builder, band: &BandDef, at: Cursor, up: f32, rng: &mut Rng) {
+    for (extra, chance) in &band.extras {
+        if rng.chance(*chance) {
+            extra.hang(b, at, up, rng);
+            return;
+        }
     }
 }
 
@@ -653,6 +928,7 @@ fn populate(
             kind,
             theta: wrap_theta(theta + dt / r),
             y: y + dy,
+            asleep: None,
         });
         *next_enemy = y + band.enemy_every * rng.range(0.75, 1.3);
         return;
@@ -681,7 +957,6 @@ fn populate(
 }
 
 /// Horizontal clearance in metres between two platforms (0 when overlapping).
-#[cfg(test)]
 pub fn gap_between(profile: &TowerProfile, a: &CylAabb, b: &CylAabb) -> f32 {
     let r = play_radius(profile, (a.y_max + b.y_max) * 0.5);
     ((delta_theta(a.theta, b.theta).abs() - a.half_theta - b.half_theta) * r).max(0.0)
@@ -759,8 +1034,125 @@ mod tests {
                     &s.course.platforms[w[0][0] as usize],
                     &s.course.platforms[w[1][0] as usize],
                 );
-                assert!(gap_between(&s.profile, &a.home, &b.home) < 14.0);
+                // From a terrace you can walk to wherever the next ledge is;
+                // anywhere else, a long way across needs something to carry
+                // you over it.
+                let level = |y: f32| (y - a.home.y_max).abs() < 13.0;
+                let carried = s.course.props.iter().any(|p| {
+                    use crate::game::props::PropKind as K;
+                    level(p.y)
+                        && matches!(
+                            p.kind,
+                            K::Window { .. } | K::Door { .. } | K::Chain { .. } | K::Pylon
+                        )
+                }) || s
+                    .course
+                    .anchors
+                    .iter()
+                    .any(|a| a.sweep != Sweep::Fixed && level(a.y));
+                let gap = gap_between(&s.profile, &a.home, &b.home);
+                let easy = a.terrace || a.turns() || b.turns() || gap < 14.0;
+                assert!(easy || carried, "{gap} m at {} in {i}", b.home.y_max);
             }
+        }
+    }
+
+    /// The spec's own yardstick: a good third of the climb should be made of
+    /// architecture that does something.
+    #[test]
+    fn flat_shelves_are_no_longer_the_rule() {
+        for i in 0..STAGE_COUNT {
+            let (mut built, mut all) = (0, 0);
+            let mut kinds = std::collections::BTreeSet::new();
+            for seed in 0..12 {
+                let s = expand(i, &stage_def(i), seed);
+                let route = s.course.route();
+                for step in &route {
+                    let p = &s.course.platforms[step[0] as usize];
+                    let new = p.look != Look::Plain
+                        || p.spin != 0.0
+                        || matches!(
+                            p.kind,
+                            PlatformKind::Piston { .. }
+                                | PlatformKind::Tilt { .. }
+                                | PlatformKind::Hatch { .. }
+                                | PlatformKind::Orbit { .. }
+                        );
+                    if new {
+                        kinds.insert(
+                            format!("{:?}{:?}{}", p.look, p.kind, p.spin != 0.0)[..9].to_string(),
+                        );
+                    }
+                    built += new as u32;
+                    all += !p.terrace as u32;
+                }
+                // Portals, doors and chains stand in for a ledge each.
+                let props = s.course.props.iter();
+                built += props
+                    .filter(|p| {
+                        use crate::game::props::PropKind as K;
+                        matches!(
+                            p.kind,
+                            K::Window { .. }
+                                | K::Door { .. }
+                                | K::Chain { .. }
+                                | K::Pylon
+                                | K::Plume { .. }
+                        )
+                    })
+                    .count() as u32
+                    / 2;
+                let arms = s.course.anchors.iter().map(|a| match a.sweep {
+                    Sweep::Fixed => 0.0,
+                    Sweep::Crane { .. } => 1.0,
+                    // These come in pairs.
+                    Sweep::Astrolabe { .. } => 0.5,
+                });
+                built += arms.sum::<f32>() as u32;
+            }
+            let share = built as f32 / all as f32;
+            println!(
+                "{i}: {:.0}% of {all} steps, {} kinds",
+                share * 100.0,
+                kinds.len()
+            );
+            assert!(
+                share > 0.30,
+                "stratum {i} is only {:.0}% new",
+                share * 100.0
+            );
+        }
+    }
+
+    #[test]
+    fn what_looks_solid_is_solid_and_never_traps_you() {
+        for i in 0..STAGE_COUNT {
+            let (mut stone, mut grates) = (0, 0);
+            for seed in 0..12 {
+                let mut s = expand(i, &stage_def(i), seed);
+                let _ = s.prove(&tech_through(i), &|_| {});
+                let all = &s.course.platforms;
+                for p in all.iter().filter(|p| !p.is_wall() && !p.terrace) {
+                    stone += p.solid as u32;
+                    grates += !p.solid as u32;
+                    assert!(
+                        !p.solid || p.kind == PlatformKind::Static,
+                        "moving ledges must stay passable: {:?}",
+                        p.kind
+                    );
+                }
+                // Every floor above the ground has a way up through it.
+                for top in s.def.sections.iter().map(|x| x.top) {
+                    assert!(
+                        all.iter()
+                            .any(|p| p.terrace && !p.solid && p.home.y_max == top),
+                        "{} floor {top} is sealed",
+                        s.def.name
+                    );
+                }
+            }
+            assert!(stone > 20, "{i}: hardly any stone ({stone})");
+            assert!(grates > 20, "{i}: hardly any grates ({grates})");
         }
     }
 }

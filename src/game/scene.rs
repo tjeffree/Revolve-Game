@@ -2,13 +2,15 @@
 //! effects. Runs once per rendered frame and only ever reads game state.
 
 use crate::engine::camera::{CameraTarget, OrbitCamera};
-use crate::engine::frame::{Actor, FrameData, PostParams, RibbonKind, Sprite, SpriteKind};
+use crate::engine::frame::{Actor, FrameData, Palette, PostParams, RibbonKind, Sprite, SpriteKind};
 use crate::engine::particles::{Particle, Particles};
 use crate::engine::pixel::Canvas;
 use crate::game::enemies::{Mood, TURRET_BEAM};
 use crate::game::hero::{self, HERO_GLOW, HeroPose};
+use crate::game::horizon::{self, Weather};
 use crate::game::physics::PLAY_OFFSET;
 use crate::game::player::{MoveEvent, Player, RUN_SPEED};
+use crate::game::props::Struck;
 use crate::game::stage::EnemyKind;
 use crate::game::stage::Stage;
 use crate::game::stage_view::{StageView, world_at};
@@ -23,6 +25,10 @@ use glam::{Vec3, Vec4};
 use std::sync::Arc;
 
 const GHOST_LIFE: f32 = 0.26;
+/// Enough to clear a ledge's front edge from where characters stand.
+const PASS_LIFT: f32 = 1.4;
+/// How far inside the wall a crypt passage runs.
+const CRYPT_DEPTH: f32 = 3.4;
 
 struct Ghost {
     canvas: Arc<Canvas>,
@@ -247,36 +253,70 @@ impl Scene {
     fn ambient(&mut self, stage: &Stage, rising_y: f32, dt: f32) {
         let cam = &self.camera;
         let (theta, y) = (cam.theta, cam.y);
-        self.ember_debt += dt * 34.0;
+        let weather = stage.def.sky.weather_at(y);
+        self.ember_debt += dt
+            * match weather {
+                Weather::Rain => 150.0,
+                Weather::Aether => 26.0,
+                _ => 34.0,
+            };
         while self.ember_debt >= 1.0 {
             self.ember_debt -= 1.0;
             let r = &mut self.particles.rng;
             let (dt, dy, off) = (r.range(-0.9, 0.9), r.range(-10.0, 8.0), r.range(0.4, 9.0));
             let pos = world_at(&stage.profile, theta + dt, y + dy, off);
-            let ash = r.chance(0.45);
             let drift = Vec3::new(r.range(-0.5, 0.5), 0.0, r.range(-0.5, 0.5));
             let life = r.range(2.0, 4.0);
             let size = r.range(0.016, 0.040);
-            self.particles.push(if ash {
-                Particle {
-                    kind: SpriteKind::Smoke,
-                    pos,
-                    vel: drift - Vec3::Y * 0.6,
-                    life,
-                    size: size * 1.4,
-                    color: Vec3::splat(0.13),
-                    opacity: 0.55,
+            let ash = Particle {
+                kind: SpriteKind::Smoke,
+                pos,
+                vel: drift - Vec3::Y * 0.6,
+                life,
+                size: size * 1.4,
+                color: Vec3::splat(0.13),
+                opacity: 0.55,
+                ..Default::default()
+            };
+            let ember = Particle {
+                kind: SpriteKind::Glow,
+                pos,
+                vel: drift + Vec3::Y * 1.1,
+                life,
+                size,
+                color: stage.palette.accent * 2.4,
+                opacity: 0.0,
+                ..Default::default()
+            };
+            let common = r.chance(0.84);
+            let fall = r.range(19.0, 24.0);
+            self.particles.push(match weather {
+                Weather::Ash if common => ash,
+                Weather::Embers if common => ember,
+                Weather::Ash => ember,
+                Weather::Embers => ash,
+                // Slanting streaks, with a sour tint.
+                Weather::Rain => Particle {
+                    kind: SpriteKind::Spark,
+                    pos: pos + Vec3::Y * 6.0,
+                    vel: tangent(theta) * -3.4 - Vec3::Y * fall,
+                    life: 0.62,
+                    size: 0.016,
+                    color: (stage.palette.key + Vec3::new(0.05, 0.30, 0.0)) * 0.42,
+                    opacity: 0.0,
                     ..Default::default()
-                }
-            } else {
-                Particle {
+                },
+                // Charge hanging in thin air.
+                Weather::Aether => Particle {
+                    kind: SpriteKind::Glow,
                     pos,
-                    vel: drift + Vec3::Y * 1.1,
-                    life,
-                    size,
-                    color: stage.palette.accent * 2.4,
+                    vel: drift * 0.5 + Vec3::Y * 0.12,
+                    life: life * 0.6,
+                    size: size * 1.2,
+                    color: stage.palette.accent2 * 2.2,
+                    opacity: 0.0,
                     ..Default::default()
-                }
+                },
             });
         }
         // Spits from the rising hazard when it is close enough to matter.
@@ -362,6 +402,65 @@ impl Scene {
                     self.aberration = 0.10;
                 }
                 MoveEvent::Footstep => fx.dust(at(feet), side * 0.4, 1, grey),
+                MoveEvent::Thrown(_) => {
+                    fx.dust(at(feet), side * 4.0, 18, Vec3::splat(0.32));
+                    fx.ring(at(feet), 0.4, 9.0, stage.palette.accent * 1.6, 0.26);
+                    fx.sparks(at(feet), Vec3::Y, 18, 10.0, stage.palette.accent);
+                    self.camera.add_shake(0.22);
+                }
+                MoveEvent::ChainJump(_) => {
+                    fx.sparks(at(0.6), Vec3::Y * -0.4, 9, 5.0, Vec3::new(1.0, 0.7, 0.35));
+                }
+                MoveEvent::Warp(_) => {
+                    // The player is already at the far window: light both ends.
+                    let glass = stage.palette.accent2;
+                    fx.ring(at(0.0), 0.4, 11.0, glass * 2.0, 0.34);
+                    fx.sparks(at(0.0), side * w.player.facing, 44, 12.0, glass);
+                    fx.sparks(at(0.0), Vec3::Y * 0.5, 22, 8.0, stage.palette.accent);
+                    fx.flash(at(0.0), 1.8, glass * 2.2, 0.22);
+                    self.aberration = 0.16;
+                }
+                MoveEvent::PylonDash(_) => {
+                    fx.ring(at(0.0), 0.3, 9.0, HERO_GLOW * 1.8, 0.28);
+                    fx.sparks(at(0.0), Vec3::Y * 0.6, 26, 11.0, HERO_GLOW);
+                    self.aberration = 0.10;
+                }
+                MoveEvent::EnterCrypt | MoveEvent::LeaveCrypt => {
+                    fx.dust(at(feet), side * 1.2, 8, grey);
+                }
+            },
+            EventKind::Awake => {
+                fx.dust(at(0.0), side * 2.0, 20, grey);
+                fx.sparks(at(0.0), Vec3::Y * 0.4, 14, 7.0, stage.palette.accent);
+                self.camera.add_shake(0.12);
+            }
+            EventKind::Struck(s) => match s {
+                Struck::Bell => {
+                    let gold = Vec3::new(1.0, 0.76, 0.34);
+                    fx.ring(at(0.0), 0.6, 15.0, gold * 2.0, 0.5);
+                    fx.flash(at(0.0), 1.6, gold * 2.0, 0.2);
+                    self.camera.add_shake(0.20);
+                }
+                Struck::Pylon => {
+                    fx.ring(at(0.0), 0.3, 8.0, HERO_GLOW * 1.8, 0.26);
+                    fx.sparks(at(0.0), Vec3::Y, 20, 9.0, HERO_GLOW);
+                }
+                Struck::Chain | Struck::PinHit => {
+                    fx.sparks(at(0.0), Vec3::Y * 0.3, 12, 7.0, Vec3::new(1.0, 0.7, 0.35));
+                }
+                Struck::Shattered => {
+                    for k in 0..7 {
+                        let p = at(k as f32 * 0.9) + side * ((k % 3) as f32 - 1.0) * 1.3;
+                        fx.dust(p, side * 2.6, 9, grey);
+                        fx.sparks(p, Vec3::Y * -0.4, 4, 5.0, stage.palette.accent);
+                    }
+                    self.camera.add_shake(0.45);
+                }
+                Struck::PinSheared => {
+                    fx.sparks(at(0.0), Vec3::Y, 30, 10.0, Vec3::new(1.0, 0.7, 0.35));
+                    fx.flash(at(0.0), 1.0, stage.palette.accent * 2.0, 0.2);
+                    self.camera.add_shake(0.25);
+                }
             },
             EventKind::Crack => {
                 fx.dust(at(feet - 0.4), side * 1.6, 6, grey);
@@ -468,6 +567,18 @@ impl Scene {
         }
     }
 
+    /// The stratum's colours as they fall on the face now in view: pale under
+    /// the moon, and on the far side dark but for the tower's own fires.
+    fn face_light(&self, stage: &Stage) -> Palette {
+        let mut p = stage.palette;
+        let m = stage.def.sky.moonlight(self.camera.theta);
+        // Dark enough to feel, never so dark that a ledge is lost.
+        p.key_strength *= lerp(0.58, 1.30, m);
+        p.ambient_up *= lerp(1.05, 1.15, m);
+        p.ambient_down *= lerp(1.60, 0.95, m);
+        p
+    }
+
     fn begin(&self, stage: &Stage, aspect: f32, abyss_y: f32) -> FrameData {
         let c = &self.camera;
         FrameData {
@@ -478,7 +589,7 @@ impl Scene {
             cam_y: c.y,
             cam_axis_dist: c.axis_distance(),
             tower_radius: c.radius,
-            palette: stage.palette,
+            palette: self.face_light(stage),
             abyss_y,
             post: PostParams {
                 aberration: self.aberration,
@@ -493,6 +604,7 @@ impl Scene {
     /// The tower alone, for menus.
     pub fn draw_orbit(&self, stage: &Stage, aspect: f32) -> FrameData {
         let mut f = self.begin(stage, aspect, -4.0);
+        horizon::draw(stage, self.time, &mut f);
         self.view.draw(stage, -4.0, 1.0, self.time, &mut f);
         self.particles.draw(&mut f);
         f
@@ -501,6 +613,7 @@ impl Scene {
     pub fn draw(&self, w: &World, alpha: f32, aspect: f32) -> FrameData {
         let stage = &w.stage;
         let mut f = self.begin(stage, aspect, w.rising_y);
+        horizon::draw(stage, self.time, &mut f);
         self.view.draw(stage, w.rising_y, alpha, self.time, &mut f);
 
         self.draw_shrines(w, &mut f);
@@ -512,17 +625,21 @@ impl Scene {
         let centre = world_at(&stage.profile, theta, y + 0.95, PLAY_OFFSET);
         // Invulnerability after a hit reads as a fast blink.
         let blink = p.iframes > 0.0
+            && p.crypt.is_none()
             && !p.is_dashing()
             && p.since_dash > 0.1
             && (self.time * 22.0).fract() < 0.4;
         let dead = w.hull <= 0;
+        let deep = p.recess();
         if !dead {
             if !blink {
                 f.actors.push(Actor {
                     canvas: self.hero.clone(),
-                    pos: world_at(&stage.profile, theta, y, PLAY_OFFSET),
+                    // Walks in behind the wall, but is never lost from view.
+                    pos: world_at(&stage.profile, theta, y, PLAY_OFFSET - deep * CRYPT_DEPTH),
                     pixel: hero::PIXEL,
-                    flash: if p.stun > 0.0 { 0.75 } else { 0.0 },
+                    flash: if p.stun > 0.0 { 0.75 } else { -deep },
+                    lift: PASS_LIFT + deep * (CRYPT_DEPTH + 2.0),
                     ghost: None,
                 });
             }
@@ -541,6 +658,7 @@ impl Scene {
                 pos: g.pos,
                 pixel: hero::PIXEL,
                 flash: 0.0,
+                lift: PASS_LIFT,
                 ghost: Some((HERO_GLOW * 0.9).extend(k * k)),
             });
         }
@@ -583,7 +701,11 @@ impl Scene {
             // Turrets aim freely instead of facing left or right.
             canvas.clear(e.facing < 0.0 && e.kind != EnemyKind::Turret);
             foes::draw(&mut canvas, e);
-            let off = if e.kind == EnemyKind::Turret {
+            let asleep = e.asleep.is_some();
+            if asleep {
+                canvas.petrify();
+            }
+            let off = if e.kind == EnemyKind::Turret || asleep {
                 0.75
             } else {
                 PLAY_OFFSET
@@ -594,8 +716,16 @@ impl Scene {
                 pos,
                 pixel: hero::PIXEL,
                 flash: e.flash * 0.8,
+                lift: if e.kind == EnemyKind::Turret {
+                    0.0
+                } else {
+                    PASS_LIFT
+                },
                 ghost: None,
             });
+            if asleep {
+                continue;
+            }
             let hot = Vec3::new(1.0, 0.52, 0.18);
             let centre = pos + Vec3::Y * e.body.height * 0.5;
             f.light(
@@ -881,11 +1011,24 @@ mod tests {
         let b = w.player.body;
         let mut s = Scene::new(view, &w.stage, b.theta, b.y);
         let mut bot = Autopilot::new(2);
+        // Windows and crypts move the player in an instant; give the camera a
+        // moment to swing round after them.
+        let mut swing: f32 = 0.0;
         for i in 0..(20.0 / SIM_DT) as u32 {
             let input = bot.play(&w);
             w.step(&input, SIM_DT);
             if i % 2 == 0 {
                 let events = std::mem::take(&mut w.events);
+                let leapt = |e: &Event| {
+                    matches!(
+                        e.kind,
+                        EventKind::Move(MoveEvent::Warp(_)) | EventKind::Swallowed
+                    )
+                };
+                swing -= SIM_DT * 2.0;
+                if w.player.crypt.is_some() || events.iter().any(leapt) {
+                    swing = 0.6;
+                }
                 s.update(&w, &events, 1.0, SIM_DT * 2.0);
                 let f = s.draw(&w, 1.0, 1.78);
                 assert!(f.view_proj.is_finite());
@@ -900,11 +1043,12 @@ mod tests {
                         .all(|r| r.pos.iter().all(|v| v.is_finite()))
                 );
                 // Vertical framing: half the visible height is about 7.5 m.
-                assert!(
-                    (s.camera.y - w.player.body.y).abs() < 8.5,
-                    "player left the frame"
-                );
-                assert!(s.lag(&w) * s.camera.radius < 9.0);
+                if swing <= 0.0 {
+                    let off = (s.camera.y - w.player.body.y).abs();
+                    assert!(off < 8.5, "player left the frame by {off}");
+                    let lag = s.lag(&w) * s.camera.radius;
+                    assert!(lag < 9.0, "camera {lag} m behind");
+                }
             }
             if w.outcome.is_some() {
                 break;

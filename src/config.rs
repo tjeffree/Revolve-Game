@@ -9,6 +9,7 @@ use crate::engine::input::Bindings;
 use crate::engine::pad::PadSettings;
 use crate::game::loadout::Loadout;
 use crate::game::stage::STAGE_COUNT;
+use crate::ui::lessons::Lesson;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -131,6 +132,8 @@ pub struct Progress {
     pub best_times: Vec<Option<f32>>,
     pub run: Option<RunSave>,
     pub ascended: bool,
+    /// Moves the player has shown they know; never prompted for again.
+    pub learned: Vec<Lesson>,
 }
 
 impl Progress {
@@ -329,6 +332,7 @@ mod tests {
         run.loadout.take(crate::game::loadout::Offer::POOL[1]);
         run.hull = Some(3);
         p.run = Some(run);
+        p.learned = vec![Lesson::Jump, Lesson::DoubleJump];
         store.save_progress(&p);
         let q = store.load_progress();
         assert_eq!(q, p);
@@ -337,6 +341,23 @@ mod tests {
         p.record_clear(STAGE_COUNT - 1, 1.0);
         assert_eq!(p.unlocked, STAGE_COUNT - 1);
         assert!(p.ascended);
+    }
+
+    /// Exactly what the game wrote before lessons existed.
+    #[test]
+    fn saves_from_before_lessons_still_load() {
+        let dir = TempDir::new("old-progress");
+        std::fs::write(
+            dir.0.join("progress.ron"),
+            "(unlocked: 2, best_times: [Some(75.9), Some(112.1), None, None, None, None],
+              run: Some((stratum: 2, seed: 1146472564, loadout: (blade: PneumaticRapier,
+              gun: ArcThrower, relics: []), hull: Some(3))), ascended: false)",
+        )
+        .unwrap();
+        let p = Store::at(&dir.0).load_progress();
+        assert_eq!((p.unlocked, p.best_times[0]), (2, Some(75.9)));
+        assert_eq!(p.run.map(|r| (r.stratum, r.hull)), Some((2, Some(3))));
+        assert!(p.learned.is_empty());
     }
 
     #[test]

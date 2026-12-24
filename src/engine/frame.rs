@@ -24,12 +24,15 @@ pub struct CylInstance {
     pub offset: [f32; 4],
     /// rgb multiplier, visibility.
     pub tint: [f32; 4],
+    /// Climb in metres per radian about the mesh's own theta 0, white heat, -.
+    pub warp: [f32; 4],
 }
 
 impl CylInstance {
     pub const IDENTITY: Self = Self {
         offset: [0.0; 4],
         tint: [1.0; 4],
+        warp: [0.0; 4],
     };
 }
 
@@ -92,6 +95,8 @@ impl Sprite {
 pub enum RibbonKind {
     Beam = 0,
     Chain = 1,
+    /// A shaft of light seen through haze: soft all the way across.
+    Haze = 2,
 }
 
 #[repr(C)]
@@ -124,6 +129,13 @@ pub struct Palette {
     pub key_strength: f32,
     pub ambient_up: Vec3,
     pub ambient_down: Vec3,
+    /// Wall skins: bearing of the first, threshold, and the two kinds.
+    pub skin: Vec4,
+    /// Up to three cloud decks: heights and densities.
+    pub cloud_y: Vec4,
+    pub cloud_d: Vec4,
+    /// Bearing of the moon.
+    pub moon: f32,
 }
 
 impl Default for Palette {
@@ -148,6 +160,10 @@ impl Default for Palette {
             key_strength: 2.1,
             ambient_up: Vec3::new(0.085, 0.10, 0.16),
             ambient_down: Vec3::new(0.060, 0.035, 0.030),
+            skin: Vec4::new(0.0, 9.0, 0.0, 0.0),
+            cloud_y: Vec4::ZERO,
+            cloud_d: Vec4::ZERO,
+            moon: 0.0,
         }
     }
 }
@@ -176,7 +192,10 @@ pub struct Actor {
     pub pos: Vec3,
     /// Metres per sprite pixel.
     pub pixel: f32,
+    /// Toward 1 burns white; toward -1 sinks into a rim-lit silhouette.
     pub flash: f32,
+    /// Sort this many metres nearer the camera than it stands.
+    pub lift: f32,
     /// Draw as an additive afterimage of this colour and strength instead.
     pub ghost: Option<Vec4>,
 }

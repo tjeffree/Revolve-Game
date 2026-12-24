@@ -38,6 +38,10 @@ pub enum Mat {
     Phase = 10,
     Slag = 11,
     Far = 12,
+    /// Open ironwork: the holes are really cut out, in shadows too.
+    Grating = 13,
+    /// Glowing chevrons that climb: "you can jump up through this".
+    Arrows = 14,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,24 +173,48 @@ impl MeshBuilder {
         self.indices.extend(order.iter().map(|i| base + i));
     }
 
-    /// Smooth tower wall between two altitudes.
+    /// Plain round tower wall between two altitudes.
+    #[cfg(test)]
     pub fn tower_wall(&mut self, profile: &TowerProfile, y0: f32, y1: f32, segments: u32) {
+        self.shaped_wall(profile, (y0, y1), segments, |_, _, _| 0.0, |_, _| 0.0);
+    }
+
+    /// Tower wall set back by `recess(theta, y, radius)` metres, and torn open
+    /// where `breach(theta, y)` rises toward 1. The shader finds the breach in
+    /// the green channel and the nominal radius in alpha.
+    pub fn shaped_wall(
+        &mut self,
+        profile: &TowerProfile,
+        (y0, y1): (f32, f32),
+        segments: u32,
+        recess: impl Fn(f32, f32, f32) -> f32,
+        breach: impl Fn(f32, f32) -> f32,
+    ) {
+        let at = |theta: f32, y: f32| {
+            let r = profile.radius_at(y);
+            r - recess(theta, y, r)
+        };
         let rows = ((y1 - y0) / 0.75).ceil().max(1.0) as u32;
         let base = self.verts.len() as u32;
         for j in 0..=rows {
             let y = y0 + (y1 - y0) * j as f32 / rows as f32;
-            let r = profile.radius_at(y);
-            let slope = profile.slope_at(y);
-            let len = (1.0 + slope * slope).sqrt();
+            let nominal = profile.radius_at(y);
             // `segments + 1` columns: the last repeats the first at theta = TAU
             // so UVs stay continuous while positions coincide exactly.
             for i in 0..=segments {
                 let theta = TAU * i as f32 / segments as f32;
+                // The seam column must match the first exactly.
+                let t = if i == segments { 0.0 } else { theta };
+                const E: f32 = 0.02;
+                let r = at(t, y);
+                let across = (at(t + E, y) - at(t - E, y)) / (2.0 * E * r);
+                let up = (at(t, y + 0.1) - at(t, y - 0.1)) / 0.2;
+                let n = Vec3::new(-across, -up, 1.0).normalize();
                 self.verts.push(Vertex {
                     pos: [theta, y, r],
-                    normal: [0.0, -slope / len, 1.0 / len],
-                    uv: [theta * r, y],
-                    color: [1.0, 1.0, 1.0, 0.0],
+                    normal: n.to_array(),
+                    uv: [theta * nominal, y],
+                    color: [1.0, 1.0 - breach(t, y), 1.0, nominal],
                     mat: Mat::Wall as u32,
                 });
             }
@@ -308,6 +336,84 @@ impl MeshBuilder {
         }
     }
 
+    /// Tilt every vertex added since `from` so that it climbs `rise` metres
+    /// over the arc from `theta0` across `span`.
+    pub fn shear(
+        &mut self,
+        from: usize,
+        theta0: f32,
+        span: f32,
+        rise: f32,
+        radius: impl Fn(f32) -> f32,
+    ) {
+        for v in &mut self.verts[from..] {
+            let y = v.pos[1] + rise * (v.pos[0] - theta0) / span;
+            v.pos[2] += radius(y) - radius(v.pos[1]);
+            v.pos[1] = y;
+            let grade = rise / (span * v.pos[2]);
+            let [nx, ny, nz] = v.normal;
+            v.normal = Vec3::new(nx - grade * ny, ny, nz).normalize().to_array();
+        }
+    }
+
+    /// A straight girder from `a` to `b`, each `(theta, y)`, `thick` metres
+    /// deep and spanning `(inner, outer)` from the surface.
+    #[allow(clippy::too_many_arguments)]
+    pub fn strut(
+        &mut self,
+        a: (f32, f32),
+        b: (f32, f32),
+        thick: f32,
+        (inner, outer): (f32, f32),
+        mat: Mat,
+        rgb: [f32; 3],
+        radius: impl Fn(f32) -> f32 + Copy,
+    ) {
+        let from = self.verts.len();
+        let (half, span) = (thick * 0.5, b.0 - a.0);
+        let bar = CylBox::new(a.0, span, a.1 - half, a.1 + half, inner, outer)
+            .bevel(0.04)
+            .mats(mat, mat)
+            .color(rgb, 0.0);
+        self.cyl_box_at(&bar, radius);
+        self.shear(from, a.0, span, b.1 - a.1, radius);
+    }
+
+    /// A single curved sheet facing outward, `offset` from the surface. `u`
+    /// counts whole cells across the span and `v` runs upward in metres, so
+    /// repeating patterns always finish cleanly at both ends.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cyl_panel(
+        &mut self,
+        (theta0, span): (f32, f32),
+        (y0, y1): (f32, f32),
+        offset: f32,
+        cells: f32,
+        color: [f32; 4],
+        mat: Mat,
+        radius: impl Fn(f32) -> f32,
+    ) {
+        let r_mid = radius((y0 + y1) * 0.5) + offset;
+        let segs = ((span * r_mid) / 0.8).ceil().clamp(1.0, 400.0) as u32;
+        let (r0, r1) = (radius(y0) + offset, radius(y1) + offset);
+        let n = [0.0, 0.0, 1.0];
+        for i in 0..segs {
+            let (f0, f1) = (i as f32 / segs as f32, (i + 1) as f32 / segs as f32);
+            let (t0, t1) = (theta0 + span * f0, theta0 + span * f1);
+            let (u0, u1) = (cells * f0, cells * f1);
+            self.quad(
+                [
+                    corner([t0, y0, r0], n, [u0, 0.0]),
+                    corner([t1, y0, r0], n, [u1, 0.0]),
+                    corner([t1, y1, r1], n, [u1, y1 - y0]),
+                    corner([t0, y1, r1], n, [u0, y1 - y0]),
+                ],
+                color,
+                mat,
+            );
+        }
+    }
+
     /// Flat annulus at altitude 0 (the slag / storm surface).
     pub fn annulus(&mut self, r0: f32, r1: f32, segments: u32, rings: u32, mat: Mat) {
         for k in 0..rings {
@@ -414,6 +520,47 @@ impl MeshBuilder {
         }
     }
 
+    pub fn bell(&mut self, sides: u32) {
+        // Radius and height down the outside of a church bell.
+        const SHAPE: [(f32, f32); 8] = [
+            (0.0, 0.50),
+            (0.16, 0.48),
+            (0.24, 0.38),
+            (0.27, 0.10),
+            (0.33, -0.20),
+            (0.44, -0.40),
+            (0.50, -0.50),
+            (0.36, -0.46),
+        ];
+        for w in SHAPE.windows(2) {
+            let ((r0, y0), (r1, y1)) = (w[0], w[1]);
+            // Outward normal of this band; the last one faces down.
+            let n = Vec3::new(y0 - y1, r1 - r0, 0.0).normalize_or_zero();
+            for i in 0..sides {
+                let a = |k: u32| TAU * k as f32 / sides as f32;
+                let (d0, d1) = (radial(a(i)), radial(a(i + 1)));
+                let v = |d: Vec3, r: f32, y: f32, u: f32| {
+                    corner(
+                        (d * r + Vec3::Y * y).to_array(),
+                        (d * n.x + Vec3::Y * n.y).to_array(),
+                        [u, y],
+                    )
+                };
+                let (u0, u1) = (a(i) * 0.5, a(i + 1) * 0.5);
+                self.quad(
+                    [
+                        v(d0, r1, y1, u0),
+                        v(d1, r1, y1, u1),
+                        v(d1, r0, y0, u1),
+                        v(d0, r0, y0, u0),
+                    ],
+                    [1.0; 4],
+                    Mat::Armor,
+                );
+            }
+        }
+    }
+
     pub fn sphere(&mut self, lat: u32, lon: u32) {
         let p = |i: u32, j: u32| {
             let phi = std::f32::consts::PI * i as f32 / lat as f32;
@@ -487,9 +634,11 @@ pub enum Prim {
     Cone = 3,
     Sphere = 4,
     Gear = 5,
+    /// Hollow-mouthed bell, a metre tall and wide.
+    Bell = 6,
 }
 
-pub const PRIM_COUNT: usize = 6;
+pub const PRIM_COUNT: usize = 7;
 
 pub fn build_prim(p: usize) -> MeshBuilder {
     let mut m = MeshBuilder::local();
@@ -499,7 +648,8 @@ pub fn build_prim(p: usize) -> MeshBuilder {
         2 => m.hexa((0.5, 0.5), (0.0, 0.0), -0.5, 0.5),
         3 => m.cylinder(14, 0.5, 0.0),
         4 => m.sphere(10, 16),
-        _ => m.gear(12),
+        5 => m.gear(12),
+        _ => m.bell(18),
     }
     m
 }
@@ -552,6 +702,27 @@ mod tests {
         m.cyl_box(&CylBox::new(6.1, 0.4, 3.0, 3.5, -0.2, 2.0).bevel(0.08), &p);
         m.cyl_box(&CylBox::new(0.0, TAU, 9.0, 9.5, -0.2, 2.0), &p);
         assert_winding(&m, "tower");
+    }
+
+    #[test]
+    fn sheared_boxes_and_shaped_walls_still_face_outward() {
+        let p = TowerProfile::new(vec![(0.0, 10.0), (20.0, 20.0)]);
+        let mut m = MeshBuilder::cylindrical();
+        for (a, b) in [((0.2, 3.0), (0.9, 7.0)), ((6.0, 9.0), (6.6, 5.0))] {
+            m.strut(a, b, 0.4, (-0.2, 2.0), Mat::Iron, [1.0; 3], |y| {
+                p.radius_at(y)
+            });
+        }
+        let top = m.verts.iter().map(|v| v.pos[1]).fold(f32::MIN, f32::max);
+        assert!((top - 9.2).abs() < 0.01, "{top}");
+        m.shaped_wall(
+            &p,
+            (0.0, 20.0),
+            96,
+            |t, y, _| 0.4 + 0.4 * (t * 6.0 + y).sin(),
+            |_, _| 0.0,
+        );
+        assert_winding(&m, "sheared");
     }
 
     #[test]

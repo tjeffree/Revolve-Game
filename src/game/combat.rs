@@ -6,6 +6,7 @@ use crate::game::loadout::{Offer, Relic};
 use crate::game::physics::play_radius;
 use crate::game::platforms::PlatformKind;
 use crate::game::player::{Intent, Tech};
+use crate::game::props::Struck;
 use crate::game::stage::EnemyKind;
 use crate::game::world::{Event, EventKind, World};
 use crate::math::cylindrical::{CylAabb, delta_theta, wrap_theta};
@@ -72,6 +73,25 @@ pub struct Shot {
     pub color: [u8; 3],
     /// Enemies already pierced.
     hit: Vec<usize>,
+}
+
+impl Shot {
+    #[cfg(test)]
+    pub fn hostile(theta: f32, y: f32, vx: f32, vy: f32) -> Self {
+        Self {
+            theta,
+            y,
+            prev: (theta, y),
+            vx,
+            vy,
+            life: 3.0,
+            damage: 1.0,
+            friendly: false,
+            pierce: false,
+            color: [255, 96, 60],
+            hit: vec![],
+        }
+    }
 }
 
 /// Lightning drawn between two points for a moment.
@@ -265,6 +285,37 @@ impl World {
             }
         }
         self.parry(&area, s.facing);
+        self.strike_props(&area, s.facing, s.aim);
+    }
+
+    /// Let a blade meet the architecture: ring bells, shear pins, bring down
+    /// facades, and bounce off whatever is solid enough.
+    fn strike_props(&mut self, area: &CylAabb, dir: f32, aim: Aim) {
+        let hits = self.hit_course(area, dir);
+        let solid = |s: &Struck| matches!(s, Struck::Bell | Struck::Pylon | Struck::Chain);
+        if hits.is_empty() {
+            return;
+        }
+        self.hitstop = self.hitstop.max(0.045);
+        let airborne = self.player.ground.is_none();
+        if airborne && hits.contains(&Struck::Pylon) {
+            self.player.body.vy = 15.0;
+            self.player.refill(&self.tech);
+        } else if airborne && aim == Aim::Down && hits.iter().any(solid) {
+            self.player.body.vy = 14.0;
+            self.player.refill(&self.tech);
+        }
+    }
+
+    /// Strike everything breakable in `area`, reporting each as an event.
+    fn hit_course(&mut self, area: &CylAabb, dir: f32) -> Vec<Struck> {
+        let profile = &self.stage.profile;
+        let r = |y: f32| play_radius(profile, y);
+        let hits = self.stage.course.strike(area, r, dir);
+        for (s, theta, y) in &hits {
+            self.at(EventKind::Struck(*s), *theta, *y);
+        }
+        hits.into_iter().map(|h| h.0).collect()
     }
 
     /// Bat hostile shots back where they came from.
@@ -366,6 +417,8 @@ impl World {
         for (n, side) in hit {
             self.wound(n, SLAM_DAMAGE, side * 8.0);
         }
+        self.hit_course(&area, self.player.facing);
+        self.stage.course.jolt(b.theta, b.y, half * 3.0);
         if ballast {
             self.at(EventKind::Shockwave(half), b.theta, b.y);
         }
@@ -457,6 +510,9 @@ impl World {
                 if walls.iter().any(|w| w.overlaps(&b)) {
                     s.life = 0.0;
                     self.at(EventKind::Fizzle, s.theta, s.y);
+                } else if !self.hit_course(&b, s.vx.signum()).is_empty() {
+                    // Anyone's shot will do: turrets can be baited into it.
+                    s.life = if s.pierce { s.life } else { 0.0 };
                 } else if s.friendly {
                     self.shot_vs_enemies(s, &b);
                 } else if self.player_box().overlaps(&b) {
@@ -515,6 +571,7 @@ impl World {
             let (theta, y, kind) = (e.body.theta, e.body.centre_y(), e.kind);
             for a in acts.drain(..) {
                 match a {
+                    Action::Wake => self.at(EventKind::Awake, theta, y),
                     Action::Telegraph => self.at(EventKind::Telegraph(kind), theta, y),
                     Action::Lunge => self.at(EventKind::Lunge, theta, y),
                     Action::BeamOn => self.at(EventKind::Beam, theta, y),
@@ -644,6 +701,7 @@ mod tests {
                     kind: *kind,
                     theta: 3.0 + dx / r,
                     y: *y,
+                    asleep: None,
                 };
                 Enemy::spawn(&sp, stage, &w.stage.course, &w.stage.profile)
             })
@@ -712,6 +770,7 @@ mod tests {
             kind: EnemyKind::Turret,
             theta: 0.06,
             y: 0.0,
+            asleep: None,
         };
         w.enemies = vec![Enemy::spawn(&sp, 0, &w.stage.course, &w.stage.profile)];
         tap(&mut w, ATTACK);

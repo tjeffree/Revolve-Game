@@ -38,12 +38,22 @@ pub enum Cue {
     Shrine,
     Gate,
     Swallowed,
+    /// A cracked bronze bell.
+    Bell,
+    /// A boiler hatch or counterweight letting go.
+    Burst,
+    /// Stained glass turning to light.
+    Glass,
+    /// Masonry coming down.
+    Shatter,
+    /// Heavy doors and drawbridges.
+    Gears,
     UiMove,
     UiConfirm,
     UiBack,
 }
 
-pub const CUES: [Cue; 25] = [
+pub const CUES: [Cue; 30] = [
     Cue::Jump,
     Cue::DoubleJump,
     Cue::Land,
@@ -66,6 +76,11 @@ pub const CUES: [Cue; 25] = [
     Cue::Shrine,
     Cue::Gate,
     Cue::Swallowed,
+    Cue::Bell,
+    Cue::Burst,
+    Cue::Glass,
+    Cue::Shatter,
+    Cue::Gears,
     Cue::UiMove,
     Cue::UiConfirm,
     Cue::UiBack,
@@ -215,6 +230,33 @@ fn recipe(cue: Cue) -> Vec<Layer> {
         Cue::Swallowed => vec![
             layer(Noise, 600.0, 2600.0, 0.40, 0.30),
             layer(Sine, 70.0, 190.0, 0.42, 0.25),
+        ],
+        Cue::Bell => vec![
+            layer(Metal, 196.0, 195.0, 0.50, 1.60),
+            layer(Sine, 98.0, 97.5, 0.42, 1.90),
+            later(soft(layer(Sine, 294.0, 293.0, 0.14, 1.20), 0.02), 0.02),
+            layer(Noise, 3400.0, 900.0, 0.18, 0.03),
+        ],
+        Cue::Burst => vec![
+            layer(Noise, 5200.0, 700.0, 0.55, 0.22),
+            layer(Sine, 160.0, 48.0, 0.60, 0.14),
+            layer(Metal, 480.0, 420.0, 0.22, 0.20),
+        ],
+        Cue::Glass => vec![
+            soft(layer(Sine, 660.0, 1980.0, 0.22, 0.30), 0.02),
+            later(layer(Metal, 2100.0, 2600.0, 0.14, 0.40), 0.05),
+            layer(Noise, 7000.0, 3500.0, 0.16, 0.10),
+        ],
+        Cue::Shatter => vec![
+            layer(Noise, 1900.0, 140.0, 0.60, 0.30),
+            layer(Sine, 105.0, 34.0, 0.60, 0.24),
+            later(layer(Noise, 2800.0, 500.0, 0.26, 0.08), 0.16),
+            later(layer(Noise, 2300.0, 400.0, 0.22, 0.08), 0.31),
+        ],
+        Cue::Gears => vec![
+            layer(Metal, 150.0, 120.0, 0.36, 0.34),
+            later(layer(Metal, 170.0, 130.0, 0.28, 0.30), 0.14),
+            layer(Noise, 700.0, 200.0, 0.24, 0.24),
         ],
         Cue::UiMove => vec![layer(Metal, 1500.0, 1500.0, 0.07, 0.035)],
         Cue::UiConfirm => vec![

@@ -520,6 +520,7 @@ mod tests {
                 kind,
                 theta: 1.0,
                 y: 5.0,
+                asleep: None,
             };
             let base = Enemy::spawn(&spawn, 0, &course, &profile);
             for (mood, timer, clock) in [

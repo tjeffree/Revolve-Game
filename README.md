@@ -40,7 +40,27 @@ key or button can be rebound there by selecting it and pressing the new one.
 
 Moves worth knowing: down + strike in the air slams (or bounces off enemies
 before the slam is unlocked), up + strike hits overhead, down + jump drops
-through a ledge, and striking an enemy bolt sends it back.
+through a grate, and striking an enemy bolt sends it back. The pause screen
+lists every move you own with the buttons for the device in your hands.
+
+## Reading the tower
+
+- **Stone is solid. Green arrows mean you can jump up through it.**
+- Bricks slide out of the wall in a rising ripple, and shudder before they go
+  back. A slam nearby drives them out early.
+- Running down a buttress builds speed; jump at the very end to use it.
+- Land hard on a lit end of a counterweighted beam, or stand on a boiler hatch,
+  to be thrown upward.
+- Strike a bell and its golden ring stops gears, lifts and drums for a few
+  seconds, and holds flickering wards solid.
+- Dash into glowing glass to come out of its twin with your speed kept. Dash
+  through (or strike) a pylon to get your air moves back.
+- Jump off hanging chains in mid-air. Hold grapple as a crane or astrolabe arm
+  goes by.
+- Cracked facades shatter into a falling staircase, and glowing pins hold up
+  drawbridges. Blades, slams and shots all work on both, enemy shots included.
+- Grey gargoyles may be statues, may be cracked, and may be asleep.
+- Floating embers mend one plate of hull. They are never on the main route.
 
 ## Command line
 
@@ -66,6 +86,11 @@ src/config.rs          settings and progress, saved as .ron
 src/math/cylindrical.rs  theta/y/r maths, seam wrapping, tower radius spline
 src/engine/            renderer, camera, input, controllers, pixel canvas, audio, UI
 src/game/              physics, player, platforms, stages, enemies, combat, relics
+src/game/features.rs   what a stage file can ask for, and how it is built
+src/game/pieces.rs     generated set-pieces made from those features
+src/game/props.rs      bells, windows, doors, chains, steam, pylons, facades
+src/game/architecture.rs  shape and skin of the wall, breaches, wreckage
+src/game/horizon.rs    sister towers, traffic, weather, moonlight
 src/game/autopilot.rs  the climbing bot that proves stages can be finished
 src/ui/                menus, HUD, loading, settings and shrine screens
 assets/shaders/        WGSL
@@ -77,17 +102,44 @@ Settings and progress live in `%APPDATA%\Revolve` on Windows and
 
 ## Editing stages
 
-Each file in `assets/stages/` is a stack of sections, either placed ledge by
-ledge or generated from a seeded recipe. Run from the project folder and edits
+Each file in `assets/stages/` is a stack of sections, either placed feature by
+feature or generated from a seeded recipe. Run from the project folder and edits
 are picked up without rebuilding. While loading, the bot climbs every generated
 layout with the real player controller; if any jump is impossible, the layout is
 rolled again.
 
+**Authored sections** list `features` in climbing order: `Ledge` (with an
+optional `piston_curve`), `Slope`, `PivotBeam`, `DrumRing`, `GearWheel`,
+`BucketChain`, `Crane` and `Prop`. A `Prop` is a `Bell`, `StainedGlassPortal`,
+`CryptDoorway`, `Gargoyle`, `HingeBridge`, `BoilerHatch`, `ParryPylon`,
+`ChainCurtain`, `SteamPlume`, `CrackedFacade`, `CrackedSlab` or `Ember`. Add
+`side: true` to anything that is not on the way up. Portals find each other by
+`linked_id` and `exit_id`.
+
+**Generated sections** draw from weighted `styles` (single ledges) and `pieces`
+(set-pieces), and hang `extras` around ordinary ledges at the chance given.
+
+**Around the climb**, `masonry` sets the wall's skins, cross-sections and
+breaches; `sky` sets the moon, cloud decks, weather and traffic; and `horizon`
+places the sister towers.
+
 ## Tests
 
 `cargo test` covers the maths, physics, combat, menus, saves, controllers and
-shaders. It also climbs 24 generated versions of every stratum and plays each
-one from start to finish with live enemies.
+shaders. It also climbs 24 generated versions of every stratum, climbs every
+set-piece on its own with only the moves owned when it first appears, and plays
+each stratum from start to finish with live enemies.
+
+Two diagnostics help when changing layouts:
+
+```
+REVOLVE_STAGE=3   cargo test forgiveness -- --ignored --nocapture
+REVOLVE_HOP=1,17,10 cargo test look_at_hop -- --ignored --nocapture
+```
+
+The first shows how often careless attempts at each kind of hop succeed on
+stratum IV (stages count from 0). The second prints what stands around one hop:
+stage, seed, step.
 
 Preview sheets of the pixel art:
 

@@ -35,8 +35,9 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     col += vec3<f32>(0.75, 0.85, 1.0) * step(0.9965, star) * smoothstep(0.42, 0.0, sd)
         * twinkle * g.sky_top.w * smoothstep(-0.05, 0.4, h);
 
-    // Moon, hung just off the camera's right shoulder so it frames the tower.
-    let moon_dir = normalize(-cyl_radial(g.cam_cyl.x + 0.55) + vec3<f32>(0.0, 0.34, 0.0));
+    // The moon keeps its bearing: it shows from the tower's dark side, behind
+    // the silhouette, and lights the face turned toward it.
+    let moon_dir = normalize(cyl_radial(g.accent.w) + vec3<f32>(0.0, 0.30, 0.0));
     let m = max(dot(dir, moon_dir), 0.0);
     let crater = fbm(dir * 34.0, 3);
     col += g.key_color.rgb * smoothstep(0.9968, 0.9976, m) * (0.55 + 0.7 * crater) * 0.9;
@@ -52,5 +53,6 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     // Sheet lightning inside the clouds.
     let bolt = g.amb_up.w * smoothstep(0.35, 0.75, fbm(cp * 1.4 + 4.0, 3));
     col += vec3<f32>(0.45, 0.6, 1.0) * bolt * 0.8;
-    return vec4<f32>(col, 1.0);
+    let decks = cloud_decks(g.cam_pos.xyz, dir, 400.0);
+    return vec4<f32>(col * (1.0 - decks.a) + decks.rgb, 1.0);
 }

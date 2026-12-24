@@ -89,6 +89,10 @@ fn fs_ribbon(in: RibbonOut) -> @location(0) vec4<f32> {
         let hum = 0.85 + 0.15 * sin(in.uv.x * 30.0 - g.cam_pos.w * 60.0);
         return vec4<f32>((in.color.rgb * halo + vec3<f32>(core) * 1.5) * hum, 0.0) * in.color.a;
     }
+    if (in.kind > 1.5) { // light through haze
+        let soft = (1.0 - e * e) * (1.0 - e * e);
+        return vec4<f32>(in.color.rgb * soft * in.color.a, 0.0);
+    }
     // chain: alternating links
     let link = step(0.35, abs(fract(in.uv.x) - 0.5) + 0.25 * (1.0 - e));
     let body = smoothstep(1.0, 0.7, e);

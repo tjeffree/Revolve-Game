@@ -76,6 +76,8 @@ impl Hud {
         ui.opacity = 1.0;
         if w.shrine_in_reach().is_some() {
             prompt(ui, interact, "Commune with the shrine");
+        } else if w.door_in_reach() {
+            prompt(ui, interact, "Walk through the crypt");
         }
         self.draw_toast(ui);
         self.warning(ui, w);

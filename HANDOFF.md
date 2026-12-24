@@ -6,7 +6,7 @@
 - `revolve_architectural_dynamic_level_design_spec.md` has been built. What differs from it, or is missing, is listed below.
 - Six more features were then added at the user's request (see "Making it its own game").
 - The user then played all six strata in 21 minutes without dying, was watched through `--playtest`, and asked for everything that came out of it (see "After the first watched playtest").
-- 321 tests: 314 pass, 7 are optional diagnostics that only run on request. Clippy is clean. `target/release/revolve.exe` is current.
+- 333 tests: 324 pass, 9 are optional diagnostics that only run on request. Clippy is clean. `target/release/revolve.exe` is current.
 - The user's save (`%APPDATA%\Revolve`) loads. They have climbed the tower once, so the Second Ascent is open to them.
 - **Difficulty has been retuned since that playtest, and nobody has played the new version by hand.** Ask how the Wardens and the last two strata feel.
 
@@ -50,6 +50,16 @@ The recording is in `wip/playtest/run-01`. The user liked the right stick for tu
 - **Being hit hid the hitter.** The attacker is ringed and named, and the red stays at the edge of the screen.
 - **The end was a menu.** `Scene::epilogue` and `screens::ending` replace it, with totals for the whole climb (`Tally`).
 - **Second Ascent:** `StageDef::ascend`. `Stage::tier` decides how tough guards are. The slag stops getting faster after the third ascent, because the bot could not outrun it on stratum VI beyond that.
+
+### The hunter's animation
+
+The user asked for more frames, "sort of like Prince of Persia", as if rotoscoped, "especially the sword actions". A sub-agent built it.
+
+- **`hero/body.rs`** is a skeleton with fixed bone lengths, **`hero/clips.rs`** the hand-keyed poses, **`hero/motion.rs`** chooses between them and lets the old pose fade limb by limb. `Scene::pose_hero` fills in a `HeroPose`; nothing in the simulation knows about any of it.
+- **The combo** is a rising cut, a falling cut and an overhead cleave, each starting where the last ended. Damage begins at 10% of a swing, so the wind-up is only about one frame. More would mean changing combat timing.
+- **Between cuts the blade stops at the floor** (`hero::sword`), and the cape cannot overtake the hunter faster than cloth would (`Cape::update`).
+- **Known and left alone:** the cleave carries the drawn body about half a metre ahead of the real one, so a foot can hang over an edge for a moment, and the rapier makes the same wide cuts as the other blades.
+- It was judged from strips of frames, not in motion. Ask how it feels.
 
 ### Sound
 

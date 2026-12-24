@@ -215,6 +215,8 @@ impl Ride {
             r.feet.y = self.stand.y + rise * (1.6 * u - 0.6 * u * u);
             r.pose.airborne = true;
             r.pose.squash = -0.6 * (1.0 - u);
+            // Reaching for it well before it is there.
+            r.pose.swinging = u > 0.35;
             r.pose.vy = rise * (1.6 - 1.2 * u) / LEAP;
             r.pose.sway = (3.0, -r.pose.vy);
             return r;

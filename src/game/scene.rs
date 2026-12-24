@@ -5,12 +5,13 @@ use crate::engine::camera::{CameraTarget, OrbitCamera};
 use crate::engine::frame::{Actor, FrameData, Palette, PostParams, RibbonKind, Sprite, SpriteKind};
 use crate::engine::particles::{Particle, Particles};
 use crate::engine::pixel::Canvas;
+use crate::engine::timestep::SIM_DT;
 use crate::game::enemies::{Mood, TURRET_BEAM};
 use crate::game::ferry::{self, Beat, CHAIN_END, Ride, Rider};
 use crate::game::ghost::Moment;
-use crate::game::hero::{self, HERO_GLOW, HeroPose};
+use crate::game::hero::{self, Drawing, HERO_GLOW, HeroPose, Motion, Stroke};
 use crate::game::horizon::{self, Weather};
-use crate::game::physics::PLAY_OFFSET;
+use crate::game::physics::{PLAY_OFFSET, play_radius};
 use crate::game::player::{MoveEvent, Player, RUN_SPEED};
 use crate::game::props::Struck;
 use crate::game::stage::{EnemyKind, Stage};
@@ -20,9 +21,7 @@ use crate::game::warden::Deed;
 use crate::game::warden_view;
 use crate::game::world::{Event, EventKind, STRIKE_TIME, Strike, World};
 use crate::game::{foes, stage_view::frame_at};
-#[cfg(test)]
-use crate::math::cylindrical::delta_theta;
-use crate::math::cylindrical::{CylPos, lerp_theta, radial, tangent, wrap_theta};
+use crate::math::cylindrical::{CylPos, delta_theta, lerp_theta, radial, tangent, wrap_theta};
 use crate::math::rng::Rng;
 use crate::math::{damp, lerp, smoothstep};
 use glam::{Quat, Vec3, Vec4};
@@ -59,16 +58,31 @@ impl Cape {
             .collect();
     }
 
-    fn update(&mut self, root: Vec3, wind: Vec3, time: f32, dt: f32) {
+    /// `side` is the way the hunter faces: the cape stays behind them, but no
+    /// more than `room` metres behind.
+    fn update(&mut self, root: Vec3, side: Vec3, room: f32, wind: Vec3, time: f32, dt: f32) {
         if self.pts.len() != CAPE_NODES || self.pts[0].0.distance(root) > 4.0 {
             self.reset(root);
         }
         let dt = dt.clamp(1e-4, 1.0 / 30.0);
+        // Faster air makes it snap harder, across the way that it streams.
+        let flow = ((root - self.pts[0].0) / dt).clamp_length_max(26.0);
+        let across = (Vec3::Y * flow.dot(side) - side * flow.y).normalize_or(side);
+        let snap = across * (4.0 + 2.2 * flow.length());
+        let give = 1.0 - (-24.0 * dt).exp();
+        let carried = root - self.pts[0].0;
         for (i, (p, prev)) in self.pts.iter_mut().enumerate().skip(1) {
-            let flutter = (time * 11.0 - i as f32 * 0.9).sin() * 5.0;
-            let v = (*p - *prev) * (1.0 - 3.2 * dt);
+            let flutter = (time * 14.0 - i as f32 * 0.9).sin() * i as f32 / CAPE_NODES as f32;
+            let mut v = (*p - *prev) * (1.0 - 6.5 * dt);
+            // When the hunter pulls up out of a dash, the cape catches up at
+            // the pace of cloth. Any faster and it flies round their neck.
+            v -= side * ((v - carried).dot(side) - 4.0 * dt).max(0.0);
             *prev = *p;
-            *p += v + (Vec3::Y * -17.0 + wind + Vec3::Y * flutter * 0.4) * dt * dt;
+            *p += v + (Vec3::Y * -32.0 + wind + snap * flutter) * dt * dt;
+            // There is a body in the way in front, and maybe a wall behind.
+            let ahead = (*p - root).dot(side);
+            let push = side * ((ahead - ahead.clamp(-room, 0.03)) * give);
+            (*p, *prev) = (*p - push, *prev - push * 0.7);
         }
         self.pts[0] = (root, root);
         for _ in 0..6 {
@@ -86,6 +100,40 @@ impl Cape {
     }
 }
 
+/// The hunter of an earlier climb, acting out what the ghost file remembers.
+#[derive(Default)]
+struct Echo {
+    motion: Motion,
+    pose: HeroPose,
+    drawing: Drawing,
+    y: f32,
+}
+
+impl Echo {
+    fn step(&mut self, m: &Moment, radius: f32, time: f32, dt: f32) {
+        let running = m.running && !m.airborne;
+        let speed = if running { 1.0 } else { 0.0 };
+        let vy = (m.y - self.y) / dt.max(1e-4);
+        self.y = m.y;
+        self.pose = HeroPose {
+            // From where they stand, so that their feet grip the floor.
+            run_phase: m.theta * m.facing * radius * hero::CYCLES_PER_METRE,
+            speed,
+            vx: speed,
+            airborne: m.airborne,
+            vy: if m.airborne {
+                vy.clamp(-20.0, 16.0)
+            } else {
+                0.0
+            },
+            time,
+            blade: crate::game::loadout::Blade::default().stats().look,
+            ..Default::default()
+        };
+        self.drawing = self.motion.step(&self.pose, m.facing, dt);
+    }
+}
+
 pub struct Scene {
     pub camera: OrbitCamera,
     pub particles: Particles,
@@ -93,7 +141,10 @@ pub struct Scene {
     cape: Cape,
     ghosts: Vec<Ghost>,
     ghost_timer: f32,
-    hero: Arc<Canvas>,
+    pub(super) hero: Arc<Canvas>,
+    motion: Motion,
+    /// The hunter as last drawn.
+    pub(super) drawn: Drawing,
     /// Smoothed cloth drag: behind, and upward while falling.
     sway: (f32, f32),
     pub time: f32,
@@ -106,6 +157,7 @@ pub struct Scene {
     turn: f32,
     /// Where the ghost being raced is now.
     pub rival: Option<Moment>,
+    echo: Echo,
     /// The chain ferry, while the hunter is on it.
     pub ride: Option<Ride>,
     /// Where a chain is moored, on a tower that was reached by one.
@@ -133,6 +185,8 @@ impl Scene {
             ghosts: Vec::new(),
             ghost_timer: 0.0,
             hero: Arc::new(Canvas::new(1, 1, 0, 0)),
+            motion: Motion::default(),
+            drawn: Drawing::default(),
             sway: (0.0, 0.0),
             time: 0.0,
             damage: 0.0,
@@ -142,6 +196,7 @@ impl Scene {
             ember_debt: 0.0,
             turn: stage.course.turn,
             rival: None,
+            echo: Echo::default(),
             ride: None,
             dock: None,
             slag: None,
@@ -240,7 +295,7 @@ impl Scene {
             ..r.pose
         };
         // Cloth streams out along the chain rather than drooping under it.
-        let wind = side * (-4.5 * vel.dot(side) - 1.5) - Vec3::Y * (0.6 * vel.y);
+        let wind = side * (-8.0 * vel.dot(side) - 3.0) - Vec3::Y * (1.1 * vel.y);
         self.paint_hero(&pose, r.facing, feet, side, wind, dt);
         self.ride = Some(ride);
         beats
@@ -261,7 +316,7 @@ impl Scene {
         c.y = damp(c.y, b.y + 1.6 + 13.0 * k, 0.8, dt);
         c.zoom = damp(c.zoom, 18.5 + 30.0 * k, 0.8, dt);
         c.pitch = damp(c.pitch, 3.4 + 7.0 * k, 0.8, dt);
-        self.pose_hero(w, b.theta, b.y, dt);
+        self.pose_hero(w, b.theta, b.y, 0.0, dt);
         // Down it goes, past everything that was climbed.
         let slag = lerp(w.rising_y, -70.0, smoothstep(2.0, 18.0, t));
         self.slag = Some(slag);
@@ -293,6 +348,10 @@ impl Scene {
     /// Everything that runs whatever the hunter is doing.
     fn tick(&mut self, w: &World, dt: f32) {
         self.time += dt;
+        if let Some(m) = &self.rival {
+            let radius = play_radius(&w.stage.profile, m.y);
+            self.echo.step(m, radius, self.time, dt);
+        }
         self.ambient(&w.stage, w.rising_y, dt);
         self.particles.update(dt);
         self.damage = damp(self.damage, 0.0, 3.0, dt);
@@ -334,7 +393,13 @@ impl Scene {
             },
             dt,
         );
-        self.pose_hero(w, theta, y, dt);
+        // The world is drawn a little behind the last step it took.
+        let lag = if w.hitstop > 0.0 {
+            0.0
+        } else {
+            (1.0 - alpha) * SIM_DT
+        };
+        self.pose_hero(w, theta, y, lag, dt);
     }
 
     /// Slow orbit for the title screen: no player, just the tower.
@@ -358,10 +423,16 @@ impl Scene {
         self.particles.update(dt);
     }
 
-    fn pose_hero(&mut self, w: &World, theta: f32, y: f32, dt: f32) {
+    fn pose_hero(&mut self, w: &World, theta: f32, y: f32, lag: f32, dt: f32) {
         let p = &w.player;
-        let grounded = p.ground.is_some();
+        // Inside the tower there is a floor, whatever the climb says.
+        let grounded = p.ground.is_some() || p.crypt.is_some();
         let f = p.facing;
+        let vx = if p.crypt.is_some() {
+            1.0
+        } else {
+            p.body.vx * f / RUN_SPEED
+        };
         self.sway.0 = damp(self.sway.0, p.body.vx * f, 11.0, dt);
         self.sway.1 = damp(
             self.sway.1,
@@ -369,13 +440,11 @@ impl Scene {
             9.0,
             dt,
         );
+        let stride = p.body.vx.abs() * lag * hero::CYCLES_PER_METRE;
         let pose = HeroPose {
-            run_phase: p.run_phase,
-            speed: if grounded {
-                (p.body.vx.abs() / RUN_SPEED).min(1.0)
-            } else {
-                0.0
-            },
+            run_phase: p.run_phase - if grounded { stride } else { 0.0 },
+            speed: if grounded { vx.abs().min(1.0) } else { 0.0 },
+            vx,
             airborne: !grounded,
             vy: p.body.vy,
             sliding: p.sliding,
@@ -386,17 +455,23 @@ impl Scene {
             squash: p.squash,
             time: self.time,
             blade: w.loadout.blade.stats().look,
-            attack: w.fight.swing.map(|s| {
-                let reach = w.loadout.blade.stats().reach / hero::PIXEL + 5.0;
-                (s.progress(), s.pose(), reach.min(62.0))
+            attack: w.fight.swing.map(|s| Stroke {
+                k: ((s.t - lag) / s.time).clamp(0.0, 1.0),
+                combo: s.pose(),
+                reach: w.loadout.blade.stats().reach / hero::PIXEL,
             }),
             recoil: w.fight.recoil,
             sway: self.sway,
             trail: None,
+            chain: p.swing.map(|s| {
+                let a = w.stage.course.anchors[s.anchor];
+                let along = delta_theta(theta, a.theta) * play_radius(&w.stage.profile, y);
+                (along * f).atan2((a.y - y - 1.0).max(0.1))
+            }),
         };
         let feet = world_at(&w.stage.profile, theta, y, PLAY_OFFSET);
         let side = tangent(theta) * f;
-        let wind = tangent(theta) * (-p.body.vx * 0.9 + (self.time * 0.7).sin() * 2.0) - side * 2.2;
+        let wind = tangent(theta) * (-p.body.vx * 1.4 + (self.time * 0.7).sin() * 3.0) - side * 6.0;
         self.paint_hero(&pose, f, feet, side, wind, dt);
 
         // Afterimages.
@@ -426,22 +501,26 @@ impl Scene {
         wind: Vec3,
         dt: f32,
     ) {
-        let root = hero::cape_root(pose);
+        self.drawn = self.motion.step(pose, facing, dt);
+        let root = hero::cape_root(&self.drawn.body);
         let shoulder = feet + (side * root.0 + Vec3::Y * root.1) * hero::PIXEL;
-        self.cape.update(shoulder, wind, self.time, dt);
+        let room = if pose.sliding { 0.16 } else { 9.0 };
+        self.cape.update(shoulder, side, room, wind, self.time, dt);
+        // The hem gathers on the floor instead of hanging through it.
+        let floor = if pose.airborne { f32::MIN } else { 1.0 };
         let cape: Vec<_> = self
             .cape
             .pts
             .iter()
             .map(|(q, _)| {
                 let d = (*q - feet) / hero::PIXEL;
-                (d.dot(side), d.y)
+                (d.dot(side), d.y.max(floor))
             })
             .collect();
         let ((cw, ch), (ox, oy)) = (hero::CANVAS, hero::ORIGIN);
         let mut canvas = Canvas::new(cw, ch, ox, oy);
         canvas.clear(facing < 0.0);
-        hero::draw(&mut canvas, pose, &cape);
+        hero::draw(&mut canvas, pose, &self.drawn, &cape);
         self.hero = Arc::new(canvas);
     }
 
@@ -1017,10 +1096,12 @@ impl Scene {
         if let Some(s) = p.swing {
             let a = stage.course.anchors[s.anchor];
             let end = world_at(&stage.profile, a.theta, a.y, PLAY_OFFSET);
-            let hand = centre + Vec3::Y * 0.75;
+            let (x, up) = self.drawn.body.joints().off[2];
+            let side = tangent(theta) * p.facing;
+            let feet = world_at(&stage.profile, theta, y, r_offset);
             f.beam(
                 RibbonKind::Chain,
-                hand,
+                feet + (side * x + Vec3::Y * up) * hero::PIXEL,
                 end,
                 0.055,
                 Vec4::new(0.42, 0.36, 0.26, 1.0),
@@ -1045,32 +1126,15 @@ impl Scene {
         if (m.y - self.camera.y).abs() > 13.0 {
             return;
         }
-        let pose = HeroPose {
-            run_phase: self.time * 2.7,
-            speed: if m.running && !m.airborne { 1.0 } else { 0.0 },
-            airborne: m.airborne,
-            vy: 0.0,
-            sliding: false,
-            dashing: false,
-            swinging: false,
-            slamming: false,
-            hurt: false,
-            squash: 0.0,
-            time: self.time,
-            blade: crate::game::loadout::Blade::default().stats().look,
-            attack: None,
-            recoil: 0.0,
-            sway: (0.0, 0.0),
-            trail: None,
-        };
         let ((cw, ch), (ox, oy)) = (hero::CANVAS, hero::ORIGIN);
         let mut canvas = Canvas::new(cw, ch, ox, oy);
         canvas.clear(m.facing < 0.0);
-        let root = hero::cape_root(&pose);
+        let Echo { pose, drawing, .. } = &self.echo;
+        let root = hero::cape_root(&drawing.body);
         let cape: Vec<_> = (0..CAPE_NODES)
             .map(|i| (root.0 - i as f32 * 0.9, root.1 - i as f32 * 3.0))
             .collect();
-        hero::draw(&mut canvas, &pose, &cape);
+        hero::draw(&mut canvas, pose, drawing, &cape);
         let pos = world_at(&stage.profile, m.theta, m.y, PLAY_OFFSET);
         f.actors.push(Actor {
             canvas: Arc::new(canvas),
@@ -1581,7 +1645,23 @@ impl Scene {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::timestep::SIM_DT;
+
+    #[test]
+    fn a_cape_stays_behind_when_a_dash_pulls_up() {
+        let mut cape = Cape { pts: Vec::new() };
+        let (mut at, mut time) = (Vec3::ZERO, 0.0);
+        for (speed, secs) in [(0.0, 0.5), (27.0, 0.16), (6.0, 0.5), (0.0, 0.5)] {
+            for _ in 0..(secs * 60.0) as u32 {
+                let dt = 1.0 / 60.0;
+                at.x += speed * dt;
+                time += dt;
+                let wind = Vec3::X * (-6.0 - 1.4 * speed);
+                cape.update(at, Vec3::X, 9.0, wind, time, dt);
+                let ahead = cape.pts.iter().map(|p| p.0.x - at.x).fold(0.0, f32::max);
+                assert!(ahead < 0.12, "{ahead:.2} m in front at {speed} m/s");
+            }
+        }
+    }
     use crate::game::autopilot::Autopilot;
     use crate::game::stage::{expand, stage_def, tech_through};
     use crate::game::stage_view;

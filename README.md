@@ -182,6 +182,8 @@ src/math/cylindrical.rs  theta/y/r maths, seam wrapping, tower radius spline
 src/engine/            renderer, camera, input, controllers, pixel canvas, UI
 src/engine/audio.rs    mixer; `audio/score.rs` is the music, `audio/hall.rs` the echo
 src/game/              physics, player, platforms, stages, enemies, combat, relics
+src/game/hero.rs       paints the hunter; `hero/clips.rs` holds the poses,
+                       `hero/motion.rs` how they run into each other
 src/game/features.rs   what a stage file can ask for, and how it is built
 src/game/pieces.rs     generated set-pieces made from those features
 src/game/props.rs      bells, windows, doors, chains, steam, pylons, facades
@@ -274,7 +276,11 @@ Preview sheets of the pixel art:
 ```
 REVOLVE_SHEET=hero.png cargo test sprite_sheet -- --ignored
 REVOLVE_FOES=foes.png  cargo test foe_sheet    -- --ignored
+REVOLVE_HERO=folder    cargo test hero_strips  -- --ignored
 ```
+
+The last draws every one of the hunter's moves frame by frame at 60 a second.
+`REVOLVE_TAKE=run,combo` picks moves, and `REVOLVE_BLADE=HalberdSaw` a blade.
 
 ## Credits
 

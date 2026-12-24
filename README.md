@@ -4,10 +4,20 @@ A dark 2.5D action-platformer that wraps around the outside of a colossal tower.
 Climb six strata, outrun what is rising beneath you, and fight clockwork guards
 with a gothic hunter drawn in pixel art and lit by the 3D world around him.
 
-Written in Rust on a purpose-built engine (`winit` + `wgpu` + `glam`). There are
-no image or model files: stonework and characters are all generated in code. The
+![The hunter swings a burning mace as lightning leaps between two guards](docs/screenshots/cover.jpg)
+
+Written in Rust on a purpose-built engine (`winit` + `wgpu` + `glam`). The game
+has no image or model files: stonework and characters are all generated in code. The
 effects are made from public-domain recordings, and the score is played live by
 recorded strings, organ, harpsichord, bells and drums as you climb.
+
+## The six strata
+
+| | |
+| :-: | :-: |
+| ![Running to a shrine on a stone ledge](docs/screenshots/1-ash-crypts.jpg)<br>I. The Ash Crypts | ![Leaping between furnace-lit gratings](docs/screenshots/2-ironworks.jpg)<br>II. The Ironworks |
+| ![Facing the Bell Warden at its gate](docs/screenshots/3-belfry.jpg)<br>III. The Belfry | ![Jumping across turning rings under a gun turret](docs/screenshots/4-engine-nave.jpg)<br>IV. The Engine Nave |
+| ![A Votary calls down light among stained glass](docs/screenshots/5-reliquary.jpg)<br>V. The Reliquary | ![Gargoyles circling the spire above red slag](docs/screenshots/6-apex-spire.jpg)<br>VI. The Apex Spire |
 
 ## Play
 

@@ -11,13 +11,14 @@ use crate::engine::frame::Palette;
 use crate::game::architecture::{Decor, Masonry};
 use crate::game::autopilot;
 use crate::game::features::{Builder, Drum, Hoist, TowerFeature};
-use crate::game::horizon::{HorizonTower, SkyDef};
+use crate::game::horizon::{HorizonTower, SkyDef, TowerSilhouette};
 use crate::game::physics::play_radius;
 use crate::game::pieces::{Cursor, Extra, PieceKind};
 use crate::game::platforms::{Anchor, Course, Hazard, HazardKind, Platform, PlatformKind};
 #[cfg(test)]
 use crate::game::platforms::{Look, Sweep};
 use crate::game::player::{Tech, TechSet};
+use crate::game::warden::WardenDef;
 use crate::math::cylindrical::{CylAabb, TowerProfile, delta_theta, wrap_theta};
 use crate::math::rng::Rng;
 use glam::{Vec3, Vec4};
@@ -232,6 +233,17 @@ pub struct SectionDef {
     content: Section,
 }
 
+/// A law of nature that one of the sister towers does not keep.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+pub enum Quirk {
+    /// Everything falls this much more slowly, or quickly.
+    Gravity(f32),
+    /// The air slides toward +theta, in m/s².
+    Lean(f32),
+    /// Lightning looks for the hunter every so many seconds.
+    Storm(f32),
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct StageDef {
     pub name: String,
@@ -246,6 +258,14 @@ pub struct StageDef {
     pub masonry: Masonry,
     #[serde(default)]
     pub sky: SkyDef,
+    /// Sister tower whose chain is moored at the first floor.
+    #[serde(default)]
+    pub mooring: Option<TowerSilhouette>,
+    #[serde(default)]
+    pub quirk: Option<Quirk>,
+    /// Who bars the gate at the top.
+    #[serde(default)]
+    pub warden: Option<WardenDef>,
     /// Sister towers standing round this one.
     #[serde(default)]
     pub horizon: Vec<HorizonTower>,
@@ -285,6 +305,25 @@ impl StageDef {
         self.sections.last().map_or(0.0, |s| s.top)
     }
 
+    /// Leave out every gap that can only be crossed by turning the tower.
+    pub fn seize(&mut self) {
+        for s in &mut self.sections {
+            if let Section::Procedural(b) = &mut s.content {
+                b.pieces.retain(|p| p.0 != PieceKind::Turnkey);
+            }
+        }
+    }
+
+    /// Hang sleeping gargoyles round every generated section.
+    pub fn haunt(&mut self) {
+        for s in &mut self.sections {
+            if let Section::Procedural(b) = &mut s.content {
+                b.extras.retain(|e| e.0 != Extra::Roost);
+                b.extras.insert(0, (Extra::Roost, 0.55));
+            }
+        }
+    }
+
     /// The palette, with everything about the walls and sky that the shaders
     /// need to know.
     fn look(&self) -> Palette {
@@ -300,6 +339,19 @@ impl StageDef {
         p
     }
 }
+
+/// The sister tower reached from each stratum.
+const TOWERS: [(&str, &str); 6] = [
+    ("colossus", include_str!("../../assets/towers/colossus.ron")),
+    ("foundry", include_str!("../../assets/towers/foundry.ron")),
+    ("leaning", include_str!("../../assets/towers/leaning.ron")),
+    ("gears", include_str!("../../assets/towers/gears.ron")),
+    (
+        "cathedral",
+        include_str!("../../assets/towers/cathedral.ron"),
+    ),
+    ("needle", include_str!("../../assets/towers/needle.ron")),
+];
 
 /// Every stratum in climbing order. Files on disk override the embedded copy,
 /// so stages can be edited without rebuilding.
@@ -330,8 +382,16 @@ const STAGES: [(&str, &str); 6] = [
 pub const STAGE_COUNT: usize = STAGES.len();
 
 pub fn stage_def(index: usize) -> StageDef {
-    let (name, embedded) = STAGES[index.min(STAGE_COUNT - 1)];
-    let path = format!("assets/stages/{name}.ron");
+    read("stages", STAGES[index.min(STAGE_COUNT - 1)])
+}
+
+/// The sister tower moored at stratum `index`.
+pub fn tower_def(index: usize) -> StageDef {
+    read("towers", TOWERS[index.min(STAGE_COUNT - 1)])
+}
+
+fn read(folder: &str, (name, embedded): (&str, &str)) -> StageDef {
+    let path = format!("assets/{folder}/{name}.ron");
     if let Ok(text) = std::fs::read_to_string(&path) {
         match StageDef::parse(&text) {
             Ok(def) => return def,
@@ -358,6 +418,14 @@ pub struct Shrine {
     pub y: f32,
 }
 
+/// Where the chain ferry to a sister tower is tied up.
+#[derive(Debug, Clone, Copy)]
+pub struct Mooring {
+    pub theta: f32,
+    pub y: f32,
+    pub to: TowerSilhouette,
+}
+
 /// A fully expanded stratum.
 #[derive(Debug, Clone)]
 pub struct Stage {
@@ -370,6 +438,7 @@ pub struct Stage {
     pub course: Course,
     pub spawns: Vec<EnemySpawn>,
     pub shrines: Vec<Shrine>,
+    pub mooring: Option<Mooring>,
     /// Angle of the exit gate on the summit terrace.
     pub gate: f32,
     pub torches: Vec<(f32, f32)>,
@@ -415,10 +484,9 @@ impl Stage {
 
 /// Expand stage `index`. Re-rolls procedural sections until the autopilot can
 /// climb the whole thing. `progress` receives 0..1.
-pub fn load(index: usize, seed: u64, progress: &dyn Fn(f32)) -> Stage {
-    let def = stage_def(index);
+pub fn load(index: usize, def: &StageDef, seed: u64, progress: &dyn Fn(f32)) -> Stage {
     let tech = tech_through(index);
-    let mut stage = expand(index, &def, seed);
+    let mut stage = expand(index, def, seed);
     for attempt in 0..16u64 {
         match stage.prove(&tech, &|p| progress(p * 0.95)) {
             Ok(()) => return stage,
@@ -427,7 +495,7 @@ pub fn load(index: usize, seed: u64, progress: &dyn Fn(f32)) -> Stage {
                     "{} seed {seed}: step {step} unclimbable, re-rolling",
                     def.name
                 );
-                stage = expand(index, &def, seed.wrapping_add((attempt + 1) * 7919));
+                stage = expand(index, def, seed.wrapping_add((attempt + 1) * 7919));
             }
         }
     }
@@ -593,6 +661,7 @@ pub fn expand(index: usize, def: &StageDef, seed: u64) -> Stage {
     let profile = TowerProfile::new(def.profile.clone());
     let mut b = Builder::new(&profile);
     let mut shrines = vec![];
+    let mut mooring = None;
     let mut gate = 0.0;
     b.terrace(0.0, Hatch::None);
     let mut floor = 0.0;
@@ -624,6 +693,7 @@ pub fn expand(index: usize, def: &StageDef, seed: u64) -> Stage {
                     period: h.period,
                     duty: h.duty,
                     offset: h.offset,
+                    on: None,
                 }));
                 b.anchors
                     .extend(anchors.iter().map(|&(theta, y)| Anchor::fixed(theta, y)));
@@ -644,11 +714,23 @@ pub fn expand(index: usize, def: &StageDef, seed: u64) -> Stage {
                 y: s.top,
             });
         }
+        if let Some(to) = def.mooring.filter(|_| i == 0) {
+            mooring = Some(Mooring {
+                theta: wrap_theta(arrival - 7.0 / play_radius(&profile, s.top)),
+                y: s.top,
+                to,
+            });
+        }
         floor = s.top;
         gate = wrap_theta(arrival - 4.5 / play_radius(&profile, s.top));
     }
     lay_stone(&mut b.platforms, &profile);
-    let course = Course::new(b.platforms, b.hazards, b.anchors).with_props(b.props);
+    let mut course = Course::new(b.platforms, b.hazards, b.anchors).with_props(b.props);
+    match def.quirk {
+        Some(Quirk::Gravity(g)) => course.gravity = g,
+        Some(Quirk::Lean(a)) => course.lean = a,
+        _ => {}
+    }
     let (spawns, torches) = (b.spawns, b.torches);
     let (drums, hoists) = (b.drums, b.hoists);
     Stage {
@@ -660,6 +742,7 @@ pub fn expand(index: usize, def: &StageDef, seed: u64) -> Stage {
         course,
         spawns,
         shrines,
+        mooring,
         torches,
         drums,
         hoists,
@@ -949,6 +1032,7 @@ fn populate(
                     period: rng.range(2.8, 3.8),
                     duty: 0.40,
                     offset: rng.unit(),
+                    on: None,
                 });
                 break;
             }
@@ -977,6 +1061,35 @@ mod tests {
             assert!(!def.name.is_empty() && !def.numeral.is_empty());
             last_top = def.altitude.1;
         }
+    }
+
+    #[test]
+    fn every_stratum_has_a_warden_and_a_chain_to_a_tower_on_its_horizon() {
+        let mut quirks = 0;
+        for i in 0..STAGE_COUNT {
+            let def = stage_def(i);
+            assert!(def.warden.is_some(), "{} is unguarded", def.name);
+            let to = def.mooring.expect("a mooring");
+            let there = def.horizon.iter().find(|t| t.silhouette == to);
+            assert!(
+                there.is_some_and(|t| t.linked_chains),
+                "{} to {to:?}",
+                def.name
+            );
+            let s = expand(i, &def, 3);
+            let m = s.mooring.expect("placed on the first floor");
+            assert_eq!(m.y, def.sections[0].top);
+            let t = tower_def(i);
+            assert!(t.warden.is_none() && t.mooring.is_none() && t.unlocks.is_empty());
+            assert!(t.height() < 60.0, "{} is no short climb", t.name);
+            assert!(
+                !expand(i, &t, 0).shrines.is_empty(),
+                "{} has no prize",
+                t.name
+            );
+            quirks += t.quirk.is_some() as u32;
+        }
+        assert!(quirks >= 3);
     }
 
     #[test]
@@ -1043,7 +1156,11 @@ mod tests {
                     level(p.y)
                         && matches!(
                             p.kind,
-                            K::Window { .. } | K::Door { .. } | K::Chain { .. } | K::Pylon
+                            K::Window { .. }
+                                | K::Door { .. }
+                                | K::Chain { .. }
+                                | K::Pylon
+                                | K::Keyway
                         )
                 }) || s
                     .course

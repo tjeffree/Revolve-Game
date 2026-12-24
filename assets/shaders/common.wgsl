@@ -19,7 +19,7 @@ struct Globals {
     stone_b: vec4<f32>,   // rgb, wetness
     metal: vec4<f32>,     // rgb, rust amount
     accent: vec4<f32>,    // rgb, bearing of the moon
-    accent2: vec4<f32>,   // rgb, -
+    accent2: vec4<f32>,   // rgb, turn of the tower against the sky
     player: vec4<f32>,    // world position, visibility
     skin: vec4<f32>,      // bearing of the first wall skin, threshold, kinds
     cloud_y: vec4<f32>,   // heights of up to three cloud decks
@@ -77,6 +77,14 @@ fn fbm(p0: vec3<f32>, octaves: i32) -> f32 {
     return sum;
 }
 
+// From the tower's frame, which everything is drawn in, to that of the sky,
+// which does not move when the tower is turned.
+fn to_sky(v: vec3<f32>) -> vec3<f32> {
+    let s = sin(g.accent2.w);
+    let c = cos(g.accent2.w);
+    return vec3<f32>(v.x * c + v.z * s, v.y, v.z * c - v.x * s);
+}
+
 // Cloud decks crossed by a ray before `tmax`: premultiplied colour and cover.
 // They ring the tower at a distance, so they never drift between the camera
 // and the climb: you rise through a clearing and look down on them.
@@ -88,7 +96,7 @@ fn cloud_decks(origin: vec3<f32>, dir: vec3<f32>, tmax: f32) -> vec4<f32> {
         if (density <= 0.0 || abs(dir.y) < 1e-3) { continue; }
         let t = (g.cloud_y[i] - origin.y) / dir.y;
         if (t <= 0.0 || t > tmax) { continue; }
-        let p = origin.xz + dir.xz * t;
+        let p = to_sky(origin + dir * t).xz;
         let away = length(p);
         let q = vec3<f32>(p * 0.030 + vec2<f32>(time * 0.010, time * 0.006), f32(i) * 9.0 + time * 0.012);
         // Detail finer than a pixel turns to an even haze with distance.

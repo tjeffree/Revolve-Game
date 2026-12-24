@@ -9,7 +9,7 @@
 use crate::engine::frame::{
     Actor, CylInstance, FrameData, LocalInstance, MAX_LIGHTS, RibbonVertex, Sprite,
 };
-use crate::engine::mesh::{MeshBuilder, PRIM_COUNT, Prim, Vertex, build_prim};
+use crate::engine::mesh::{CylBox, MeshBuilder, PRIM_COUNT, Prim, Vertex, build_prim};
 use crate::engine::pixel::Canvas;
 use crate::engine::ui::{ATLAS_SIZE, UiBatch, UiQuad};
 use crate::math::cylindrical::{radial, tangent};
@@ -153,6 +153,26 @@ pub struct StageGeometry {
     pub dynamic: Vec<MeshBuilder>,
     /// Static props.
     pub props: Vec<(Prim, LocalInstance)>,
+    /// Every box in `chunks`, so that nothing shares a plane with them.
+    pub placed: Vec<CylBox>,
+}
+
+impl StageGeometry {
+    /// Begin a chunk that keeps clear of all those before it.
+    pub fn start(&mut self) -> MeshBuilder {
+        let mut m = MeshBuilder::cylindrical();
+        m.around = std::mem::take(&mut self.placed);
+        m
+    }
+
+    /// Finish a chunk from [`Self::start`] that lies between `y0` and `y1`.
+    pub fn add(&mut self, mut m: MeshBuilder, y0: f32, y1: f32) {
+        self.placed = std::mem::take(&mut m.around);
+        self.placed.append(&mut m.placed);
+        if !m.indices.is_empty() {
+            self.chunks.push((m, y0, y1));
+        }
+    }
 }
 
 struct GpuMesh {
@@ -1139,7 +1159,7 @@ impl Renderer {
             stone_b: v4(p.stone_b, p.wetness),
             metal: v4(p.metal, p.rust),
             accent: v4(p.accent, p.moon),
-            accent2: v4(p.accent2, 0.0),
+            accent2: v4(p.accent2, f.turn),
             player: f.player.to_array(),
             skin: p.skin.to_array(),
             cloud_y: p.cloud_y.to_array(),

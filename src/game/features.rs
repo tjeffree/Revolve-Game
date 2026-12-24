@@ -81,6 +81,8 @@ pub enum PropDef {
     /// Floor that only a slam or a long fall goes through.
     CrackedSlab,
     Ember,
+    /// Marks a gap that is crossed by turning the tower.
+    Keyway,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -569,6 +571,9 @@ impl<'a> Builder<'a> {
             }
             PropDef::Ember => {
                 self.prop(one(PropKind::Ember));
+            }
+            PropDef::Keyway => {
+                self.prop(one(PropKind::Keyway));
             }
         }
     }

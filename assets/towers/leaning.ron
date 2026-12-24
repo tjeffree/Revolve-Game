@@ -1,0 +1,52 @@
+#![enable(implicit_some, unwrap_variant_newtypes)]
+// SISTER TOWER - down is not quite where it should be. Reached from stratum III.
+(
+    name: "The Penitent Spire",
+    numeral: "*",
+    altitude: (0.0, 200.0),
+    unlocks: [],
+    lore: [
+        "It has been bowing for so long that it has forgotten to whom.",
+    ],
+    palette: (
+        stone_a: (0.140, 0.150, 0.175), stone_b: (0.080, 0.095, 0.125),
+        block_columns: 44.0, wetness: 0.60,
+        metal: (0.130, 0.130, 0.140), rust: 0.25,
+        accent: (1.00, 0.62, 0.22), accent2: (0.22, 0.80, 0.78),
+        fog: (0.030, 0.042, 0.066), fog_density: 0.040,
+        abyss: (0.10, 0.30, 0.44),
+        sky_top: (0.008, 0.014, 0.034), sky_low: (0.040, 0.056, 0.090), stars: 0.75, storm: 0.30,
+        key: (0.70, 0.82, 1.00), key_strength: 2.5,
+        ambient_up: (0.100, 0.130, 0.200), ambient_down: (0.036, 0.050, 0.070),
+    ),
+    decor: (ribs: 10, rib_metal: false, cornice_every: 11.0, window: Glass, window_density: 0.42, pipes: 0, brass: true),
+    masonry: (
+        faces: 4.4, skins: (Copper, Sandstone), blend: 0.6,
+        tiers: [(-40.0, Fluted), (22.0, Octagon), (40.0, Fluted)],
+        breaches: [(24.0, 34.0, 1.0, 3.0)], ruin: 0.9,
+    ),
+    sky: (moon: 0.4, clouds: [(-12.0, 0.8)], weather: [(0.0, Rain)], freighters: 1, drakes: 1),
+    // Everything in the air slides toward +theta.
+    quirk: Lean(15.0),
+    horizon: [
+        (theta_anchor: 0.6, distance_factor: 0.90, silhouette: RuinedColossus, emissive_color: (0.9, 0.62, 0.30), linked_chains: true),
+        (theta_anchor: 1.6, distance_factor: 0.55, silhouette: FoundryStack, emissive_color: (0.9, 0.80, 0.55)),
+        (theta_anchor: 2.7, distance_factor: 0.75, silhouette: RuinedColossus, emissive_color: (0.6, 0.62, 0.50)),
+        (theta_anchor: 3.7, distance_factor: 0.95, silhouette: RuinedColossus, emissive_color: (0.9, 0.62, 0.30), linked_chains: true),
+        (theta_anchor: 4.6, distance_factor: 0.50, silhouette: Cathedral, emissive_color: (1.0, 0.66, 0.26)),
+        (theta_anchor: 5.6, distance_factor: 0.70, silhouette: FoundryStack, emissive_color: (0.9, 0.80, 0.55)),
+    ],
+    profile: [(0.0, 10.0), (50.0, 9.0)],
+    rising: (delay: 9.0, speed: 0.75, max_lag: 20.0),
+    sections: [
+        (top: 50.0, shrine: 4.6, content: Procedural(
+            seed: 903,
+            gap: (2.0, 5.0), rise: (2.4, 3.8), width: (3.2, 5.0),
+            styles: [(Static, 3.0), (Slide, 1.4), (Phase, 0.8)],
+            pieces: [(Chains, 2.0), (Perch, 1.6), (Cracked, 1.2), (Chute, 0.8)],
+            extras: [(Bell, 0.16), (Roost, 0.16)],
+            turn: 0.4, tempo: (3.4, 4.6),
+            enemies: [(Gargoyle, 1.0)], enemy_every: 10.0,
+        )),
+    ],
+)

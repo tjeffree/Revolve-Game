@@ -14,7 +14,7 @@ pub mod shrine;
 
 use crate::engine::audio::Cue;
 use crate::engine::input::{Action, Device, Input};
-use crate::engine::pad::Layout;
+use crate::engine::pad::{Layout, PadButton};
 use crate::engine::ui::{Align, FontId, Rect, Rgba, UiBatch};
 use crate::math::damp;
 
@@ -40,6 +40,8 @@ pub struct UiInput {
     pub right: bool,
     pub confirm: bool,
     pub back: bool,
+    /// The interact control: a second thing to do with a menu entry.
+    pub other: bool,
     pub mouse: (f32, f32),
     pub mouse_moved: bool,
     pub clicked: bool,
@@ -59,6 +61,7 @@ impl UiInput {
             right: input.take(Action::Right),
             confirm: input.take(Action::Confirm),
             back: input.take(Action::Back),
+            other: input.take(Action::Interact),
             mouse: ui.to_virtual(input.mouse.0, input.mouse.1),
             mouse_moved: input.mouse_moved,
             clicked: input.clicked,
@@ -292,6 +295,8 @@ pub enum PadHint {
     Stick,
     Confirm,
     Back,
+    /// The interact button, by position.
+    Other,
 }
 
 /// Bottom-of-screen key hints that follow the active device and its labels.
@@ -303,6 +308,7 @@ pub fn hints(ui: &mut UiBatch, input: &UiInput, pairs: &[(&str, PadHint, &str)])
             (true, PadHint::Stick) => "Stick".into(),
             (true, PadHint::Confirm) => input.layout.label(input.layout.confirm()),
             (true, PadHint::Back) => input.layout.label(input.layout.back()),
+            (true, PadHint::Other) => input.layout.label(PadButton::North),
         };
         let key = key.as_str();
         x -= ui.text(

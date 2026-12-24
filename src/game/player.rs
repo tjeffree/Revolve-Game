@@ -43,6 +43,8 @@ pub const GRAPPLE_RANGE: f32 = 12.0;
 const GRAPPLE_REEL: f32 = 7.0;
 const GRAPPLE_MIN: f32 = 2.6;
 const SWING_ACCEL: f32 = 26.0;
+/// How far down the stick has to be pulled to slam, and let up to slam again.
+const PULL: (f32, f32) = (0.7, 0.4);
 const SLAM_WINDUP: f32 = 0.09;
 const SLAM_SPEED: f32 = 34.0;
 pub const HURT_IFRAMES: f32 = 1.15;
@@ -50,6 +52,13 @@ pub const HURT_IFRAMES: f32 = 1.15;
 const CHAIN_JUMP: (f32, f32) = (15.4, 10.6);
 /// Bounce from bursting through a pylon.
 const PYLON_BOOST: f32 = 11.0;
+/// Turning the tower: speed at the ledges and how fast it builds, in m/s.
+pub const TURN_SPEED: f32 = 11.0;
+const TURN_ACCEL: f32 = 34.0;
+/// Metres of turning in a full wind, and metres regained per second.
+pub const TORQUE: f32 = 30.0;
+const TORQUE_REGAIN: f32 = 5.0;
+const TORQUE_PAUSE: f32 = 0.4;
 /// Seconds before the same window can be entered again.
 const WARP_COOLDOWN: f32 = 0.35;
 /// Walking through a crypt, per radian travelled, plus the two thresholds.
@@ -93,7 +102,7 @@ impl Tech {
     pub fn hint(self) -> &'static str {
         match self {
             Tech::DoubleJump => "Press jump again in the air",
-            Tech::HeavySlam => "Hold down and strike in the air",
+            Tech::HeavySlam => "Press down in the air",
             Tech::Dash => "Dash through attacks and across gaps",
             Tech::Grapple => "Hold grapple near a pylon, release to fly",
             Tech::EightWayDash => "Dash in any direction you hold",
@@ -136,6 +145,8 @@ pub struct Intent {
     pub x: f32,
     /// -1..1; positive is up.
     pub y: f32,
+    /// -1..1; positive turns the tower to the right.
+    pub turn: f32,
     pub jump_pressed: bool,
     pub jump_held: bool,
     pub dash_pressed: bool,
@@ -221,6 +232,8 @@ pub struct Player {
     pub swing: Option<Swing>,
     grapple_latched: bool,
     slam: Slam,
+    /// Down is already held, so it is not a fresh press.
+    pulled: bool,
     pub iframes: f32,
     dropping: Option<u32>,
     drop_timer: f32,
@@ -230,6 +243,13 @@ pub struct Player {
     pub impact: f32,
     /// Racing down a slope.
     pub coasting: bool,
+    /// How fast the tower is turning under the player's hands, in m/s at the
+    /// ledges; positive is to the right.
+    pub turning: f32,
+    /// Metres of turning left, and the most there can be.
+    pub torque: f32,
+    pub max_torque: f32,
+    since_turn: f32,
     /// Control is suspended while reeling from a hit.
     pub stun: f32,
     // Animation state.
@@ -271,6 +291,7 @@ impl Player {
             swing: None,
             grapple_latched: false,
             slam: Slam::None,
+            pulled: false,
             iframes: 0.0,
             dropping: None,
             drop_timer: 0.0,
@@ -278,6 +299,10 @@ impl Player {
             warp_cooldown: 0.0,
             impact: 0.0,
             coasting: false,
+            turning: 0.0,
+            torque: TORQUE,
+            max_torque: TORQUE,
+            since_turn: 10.0,
             stun: 0.0,
             run_phase: 0.0,
             squash: 0.0,
@@ -325,9 +350,50 @@ impl Player {
 
     /// Teleport (respawn), clearing all momentum and transient state.
     pub fn place(&mut self, theta: f32, y: f32) {
-        let keep = (self.bonus_dashes, self.facing);
+        let keep = (self.bonus_dashes, self.facing, self.pulled);
+        let wind = (self.torque, self.max_torque);
         *self = Self::new(theta, y);
-        (self.bonus_dashes, self.facing) = keep;
+        (self.bonus_dashes, self.facing, self.pulled) = keep;
+        (self.torque, self.max_torque) = wind;
+    }
+
+    /// Feet planted, hands on the tower.
+    fn brace(&mut self, turn: f32, dt: f32) {
+        let planted = self.ground.is_some() && !self.is_dashing() && !self.is_slamming();
+        let want = if planted && self.torque > 0.0 && turn.abs() > 0.25 {
+            turn * TURN_SPEED
+        } else {
+            0.0
+        };
+        // Heavy to start, but it stops when you let go.
+        let rate = if want == 0.0 { 90.0 } else { TURN_ACCEL };
+        self.turning = approach(self.turning, want, rate * dt);
+        if !planted {
+            self.turning = 0.0;
+        }
+        if self.turning != 0.0 {
+            self.torque = (self.torque - self.turning.abs() * dt).max(0.0);
+            self.since_turn = 0.0;
+            self.squash = self.squash.max(0.30);
+            self.facing = self.turning.signum();
+        } else {
+            self.since_turn += dt;
+            if self.since_turn > TORQUE_PAUSE {
+                self.torque = (self.torque + TORQUE_REGAIN * dt).min(self.max_torque);
+            }
+        }
+    }
+
+    /// Apply this step's turning to the course. Returns the angle turned.
+    pub fn haul(&mut self, course: &mut Course, profile: &TowerProfile, dt: f32) -> f32 {
+        if self.turning == 0.0 {
+            return 0.0;
+        }
+        let by = self.turning * dt / play_radius(profile, self.body.y);
+        if course.turn_by(self.ground, by) {
+            self.body.theta = wrap_theta(self.body.theta - by);
+        }
+        by
     }
 
     /// Fling the player, e.g. from taking a hit or bouncing off a slam.
@@ -351,6 +417,20 @@ impl Player {
         }
     }
 
+    /// Whether down has just been pressed. Holding it since before a jump, a
+    /// drop through a grate or a hit does not count, and a press during a dash
+    /// waits for the dash to end.
+    fn pull_down(&mut self, input: &Intent) -> bool {
+        let down = -input.y;
+        if down < PULL.1 {
+            self.pulled = false;
+        } else if down >= PULL.0 && down >= input.x.abs() && !self.pulled && !self.is_dashing() {
+            self.pulled = true;
+            return true;
+        }
+        false
+    }
+
     /// Advance one fixed step.
     pub fn step(
         &mut self,
@@ -363,12 +443,17 @@ impl Player {
     ) {
         self.prev = (self.body.theta, self.body.y);
         self.impact = 0.0;
+        let pull = self.pull_down(intent);
         if self.crypt.is_some() {
             self.walk_crypt(tech, dt, events);
             return;
         }
         let locked = self.stun > 0.0;
-        let input = if locked { Intent::default() } else { *intent };
+        let mut input = if locked { Intent::default() } else { *intent };
+        self.brace(input.turn, dt);
+        if self.turning != 0.0 {
+            input.x = 0.0;
+        }
 
         // Buffers tick down first, so a press survives exactly its window.
         let tick = |t: &mut f32| *t = (*t - dt).max(0.0);
@@ -405,6 +490,10 @@ impl Player {
         self.take_throw(&input, course, tech, events);
         self.try_grapple(&input, course, profile, tech, events);
         self.try_dash(&input, tech, events);
+        let free = self.ground.is_none() && self.swing.is_none() && !self.is_dashing();
+        if pull && free && !locked && tech.has(Tech::HeavySlam) {
+            self.start_slam();
+        }
 
         if self.is_dashing() {
             self.dash_time -= dt;
@@ -631,7 +720,10 @@ impl Player {
         }
 
         let vy = self.body.vy;
-        let mut g = if vy > 0.0 { GRAVITY_RISE } else { GRAVITY_FALL };
+        let mut g = course.gravity * if vy > 0.0 { GRAVITY_RISE } else { GRAVITY_FALL };
+        if !grounded {
+            self.body.vx += course.lean * dt;
+        }
         if vy.abs() < APEX_SPEED && input.jump_held && !grounded {
             g *= APEX_GRAVITY;
         }
@@ -643,7 +735,7 @@ impl Player {
         if vy <= 0.0 {
             self.rising_jump = false;
         }
-        self.body.vy = (self.body.vy - g * dt).max(-MAX_FALL);
+        self.body.vy = (self.body.vy - g * dt).max(-MAX_FALL * course.gravity.sqrt());
 
         // Wall slide while pressing into a wall and falling.
         self.sliding =
@@ -748,7 +840,6 @@ impl Player {
             || self.dash_cooldown > 0.0
             || self.dash_charges == 0
             || self.is_dashing()
-            || self.is_slamming()
             || !tech.has(Tech::Dash)
         {
             return;
@@ -770,6 +861,8 @@ impl Player {
         self.dash_time = DASH_TIME;
         self.iframes = self.iframes.max(DASH_IFRAMES);
         self.swing = None;
+        // Down also aims a dash, so a dash breaks out of a slam.
+        self.slam = Slam::None;
         self.rising_jump = false;
         self.steer_lock = 0.0;
         events.push(MoveEvent::Dash);
@@ -1001,6 +1094,7 @@ mod tests {
     const IDLE: Intent = Intent {
         x: 0.0,
         y: 0.0,
+        turn: 0.0,
         jump_pressed: false,
         jump_held: false,
         dash_pressed: false,
@@ -1228,6 +1322,62 @@ mod tests {
         assert_eq!(r.count(|e| *e == MoveEvent::GrappleRelease), 1);
     }
 
+    #[test]
+    fn turning_brings_the_next_ledge_round_and_runs_down_the_wind() {
+        let ledge = |t: f32, y: f32| {
+            Platform::new(
+                PlatformKind::Static,
+                CylAabb::new(t, 1.5 / 13.25, y - 0.5, y),
+            )
+        };
+        // Fourteen metres of open air between them.
+        let mut r = Rig::new(vec![ledge(1.0, 0.0), ledge(1.0 + 17.0 / 13.25, 2.0)], &[]);
+        r.run(0.1, IDLE);
+        let gap = |r: &Rig| {
+            let at = |i: usize| r.course.platforms[i].aabb.theta;
+            delta_theta(at(0), at(1)) * 13.25
+        };
+        let before = gap(&r);
+        let left = Intent { turn: -1.0, ..IDLE };
+        for _ in 0..140 {
+            r.step(left);
+            r.p.haul(&mut r.course, &r.profile, DT);
+            r.course.press(0, r.p.body.theta, 0.0);
+        }
+        assert!(gap(&r) < before - 9.0, "{before} m became {}", gap(&r));
+        assert_eq!(r.p.ground, Some(0), "still on the same ledge");
+        let on = delta_theta(r.course.platforms[0].aabb.theta, r.p.body.theta);
+        assert!((on * 13.25).abs() < 0.05, "slid {on} on the ledge");
+        assert!(r.p.torque < TORQUE - 9.0);
+        // Letting go stops it at once, and the wind comes back.
+        r.run(0.2, IDLE);
+        assert_eq!(r.p.turning, 0.0);
+        r.run(8.0, IDLE);
+        assert_eq!(r.p.torque, TORQUE);
+        // There is nothing to brace against in the air.
+        r.step(PRESS);
+        r.run(0.1, Intent { turn: 1.0, ..HOLD });
+        assert_eq!(r.p.turning, 0.0);
+    }
+
+    #[test]
+    fn on_a_floor_the_player_is_held_and_the_floor_turns() {
+        let mut floor = Rig::floor();
+        floor.terrace = true;
+        let mut r = Rig::new(vec![floor], &[]);
+        r.run(0.1, IDLE);
+        for _ in 0..60 {
+            r.step(Intent { turn: 1.0, ..IDLE });
+            r.p.haul(&mut r.course, &r.profile, DT);
+        }
+        let moved = delta_theta(1.0, r.p.body.theta);
+        assert!(r.course.turn > 0.1);
+        assert!(
+            (moved + r.course.turn).abs() < 1e-3,
+            "still against the sky"
+        );
+    }
+
     fn with_props(props: Vec<Prop>, tech: &[Tech]) -> Rig {
         let mut r = Rig::new(vec![Rig::floor()], tech);
         r.course.props = props;
@@ -1373,6 +1523,101 @@ mod tests {
         r.run(0.6, IDLE);
         assert_eq!(r.count(|e| *e == MoveEvent::SlamLand), 1);
         assert!(!r.p.is_slamming());
+    }
+
+    #[test]
+    fn only_a_fresh_pull_down_in_the_air_slams() {
+        let slam = &[Tech::HeavySlam][..];
+        let down = Intent { y: -1.0, ..IDLE };
+        let airborne = |tech: &[Tech]| {
+            let mut r = Rig::new(vec![Rig::floor()], tech);
+            r.p.body.y = 9.0;
+            r.step(IDLE);
+            r
+        };
+        // Down alone is enough, running or not, once the slam is learned.
+        for (tech, x, want) in [(slam, 0.0, true), (slam, 1.0, true), (&[], 0.0, false)] {
+            let mut r = airborne(tech);
+            r.step(Intent { x, ..down });
+            assert_eq!(r.p.is_slamming(), want, "{tech:?} {x}");
+        }
+        // A stick leaning down as it steers is not a pull.
+        let mut r = airborne(slam);
+        r.step(Intent {
+            x: 0.9,
+            y: -0.75,
+            ..IDLE
+        });
+        r.step(Intent {
+            x: 0.0,
+            y: -0.5,
+            ..IDLE
+        });
+        assert!(!r.p.is_slamming());
+        // Held from the ground into a jump, or let go too little: no slam.
+        let mut r = Rig::new(vec![Rig::floor()], slam);
+        r.run(0.1, down);
+        r.step(Intent { y: -1.0, ..PRESS });
+        r.run(0.1, Intent { y: -1.0, ..HOLD });
+        r.step(Intent { y: -0.5, ..HOLD });
+        r.step(Intent { y: -1.0, ..HOLD });
+        assert!(r.p.ground.is_none() && !r.p.is_slamming());
+        r.step(HOLD);
+        r.step(Intent { y: -1.0, ..HOLD });
+        assert!(r.p.is_slamming(), "a second press does");
+    }
+
+    #[test]
+    fn dropping_through_a_grate_does_not_slam() {
+        let ledge = Platform::new(PlatformKind::Static, CylAabb::from_arc(0.5, 1.5, 5.6, 6.0));
+        let mut r = Rig::new(vec![Rig::floor(), ledge], &[Tech::HeavySlam]);
+        r.p.body.y = 6.0;
+        r.run(0.1, IDLE);
+        assert_eq!(r.p.ground, Some(1));
+        r.step(Intent { y: -1.0, ..PRESS });
+        for _ in 0..30 {
+            r.step(Intent { y: -1.0, ..HOLD });
+            assert!(r.p.ground.is_none() && !r.p.is_slamming());
+        }
+    }
+
+    #[test]
+    fn a_dash_breaks_out_of_a_slam() {
+        let tech = &[Tech::HeavySlam, Tech::Dash, Tech::EightWayDash];
+        let down = Intent { y: -1.0, ..IDLE };
+        let dash = Intent {
+            dash_pressed: true,
+            ..down
+        };
+        // Down, then dash a moment later, is a dash downward.
+        for wait in [0.0, 0.05, 0.15] {
+            let mut r = Rig::new(vec![Rig::floor()], tech);
+            r.p.body.y = 14.0;
+            r.p.refill(&r.tech.clone());
+            r.step(IDLE);
+            r.run(wait, down);
+            r.step(dash);
+            assert!(r.p.is_dashing() && !r.p.is_slamming(), "after {wait}");
+            assert!(r.p.dash_is_vertical());
+            r.run(0.3, down);
+            assert!(!r.p.is_slamming(), "still held, so not a new press");
+        }
+        // Pressing down during a level dash slams as soon as it is over.
+        let mut r = Rig::new(vec![Rig::floor()], tech);
+        r.p.body.y = 14.0;
+        r.p.refill(&r.tech.clone());
+        r.step(Intent {
+            x: 1.0,
+            dash_pressed: true,
+            ..IDLE
+        });
+        r.step(down);
+        assert!(r.p.is_dashing() && !r.p.is_slamming());
+        while r.p.is_dashing() {
+            r.step(down);
+        }
+        r.step(down);
+        assert!(r.p.is_slamming());
     }
 
     #[test]

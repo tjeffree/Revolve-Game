@@ -17,6 +17,11 @@ pub enum Choice {
     OpenStrata,
     CloseStrata,
     Start(usize),
+    /// The layout of a best time, against its ghost.
+    Race(usize),
+    Daily,
+    /// Give up a place at the Warden and climb the stratum again.
+    FromFoot,
     Settings,
     Resume,
     Restart,
@@ -104,12 +109,23 @@ pub fn wordmark(ui: &mut UiBatch, x: f32, y: f32, size: f32, time: f32, alpha: f
     put(ui, at, "LVE");
 }
 
+/// Today's tower, for the title screen.
+#[derive(Debug, Clone, Default)]
+pub struct DailyCard {
+    pub date: String,
+    pub stratum: String,
+    pub twists: [&'static str; 2],
+    pub best: Option<f32>,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn main_menu(
     ui: &mut UiBatch,
     m: &mut Menu,
     input: &UiInput,
     p: &Progress,
     run_name: Option<&str>,
+    daily: &DailyCard,
     time: f32,
     dt: f32,
 ) -> Option<Choice> {
@@ -135,10 +151,25 @@ pub fn main_menu(
         ("Continue", Choice::Continue, p.run.is_some()),
         ("New Climb", Choice::NewClimb, true),
         ("Strata Select", Choice::OpenStrata, true),
+        ("Daily Tower", Choice::Daily, true),
         ("Settings", Choice::Settings, true),
         ("Quit", Choice::Quit, true),
     ];
-    let out = list(ui, m, input, dt, &items, (150.0, 488.0), 42.0, false);
+    let out = list(ui, m, input, dt, &items, (150.0, 470.0), 40.0, false);
+    if m.focus == 3 {
+        let best = daily.best.map_or("Not climbed yet".to_string(), |t| {
+            format!("Best {}", clock(t))
+        });
+        let [a, b] = daily.twists;
+        let lines = [
+            (format!("{}  -  {}", daily.date, daily.stratum), CYAN),
+            (format!("{a}, {b}.  {best}"), TEXT),
+        ];
+        for (i, (s, c)) in lines.iter().enumerate() {
+            let (y, c) = (916.0 + 32.0 * i as f32, c.alpha(0.85));
+            ui.text(FontId::Body, 25.0, 0.5, 150.0, y, Align::Left, c, s);
+        }
+    }
     if let Some(name) = run_name
         && m.focus == 0
     {
@@ -199,6 +230,11 @@ pub fn strata_select(
         );
         if m.hit(input, i, &r, open) {
             out = Some(Choice::Start(i));
+        }
+        let ghost = open && p.best_seeds.get(i).copied().flatten().is_some();
+        if ghost && input.other && m.focus == i {
+            m.sounds.push(Cue::UiConfirm);
+            out = Some(Choice::Race(i));
         }
         let mid = r.x + w * 0.5;
         if h > 0.02 {
@@ -306,20 +342,34 @@ pub fn strata_select(
             vc.alpha(e),
             &value,
         );
+        if ghost {
+            let c = CYAN.alpha(e * (0.45 + 0.4 * h));
+            ui.text(
+                FontId::Body,
+                18.0,
+                2.0,
+                mid,
+                r.y + 496.0,
+                Align::Center,
+                c,
+                "GHOST KEPT",
+            );
+        }
     }
+    let races = p.best_seeds.get(m.focus).copied().flatten().is_some();
     if button(ui, m, input, n, (cx, 920.0), 34.0, true, "Back", true) || input.back {
         m.sounds.push(Cue::UiBack);
         out = Some(Choice::CloseStrata);
     }
-    hints(
-        ui,
-        input,
-        &[
-            ("A/D", PadHint::Stick, "Choose"),
-            ("Enter", PadHint::Confirm, "Climb"),
-            ("Esc", PadHint::Back, "Back"),
-        ],
-    );
+    let mut keys = vec![
+        ("A/D", PadHint::Stick, "Choose"),
+        ("Enter", PadHint::Confirm, "Climb"),
+        ("Esc", PadHint::Back, "Back"),
+    ];
+    if races {
+        keys.insert(2, ("E", PadHint::Other, "Race your ghost"));
+    }
+    hints(ui, input, &keys);
     out
 }
 
@@ -410,6 +460,12 @@ pub struct Summary {
     pub relics: Vec<String>,
     pub new_best: bool,
     pub last_stratum: bool,
+    /// Fell to a Warden, and may face it again directly.
+    pub at_warden: bool,
+    /// Time of the ghost that was raced.
+    pub ghost: Option<f32>,
+    /// What starting again is called, away from the climb proper.
+    pub again: Option<&'static str>,
 }
 
 fn stats(ui: &mut UiBatch, cx: f32, y: f32, s: &Summary, e: f32) {
@@ -456,10 +512,13 @@ fn stats(ui: &mut UiBatch, cx: f32, y: f32, s: &Summary, e: f32) {
             "NEW BEST",
         );
     }
-    let relics = if s.relics.is_empty() {
-        "No relics carried".to_string()
-    } else {
-        s.relics.join("   ")
+    let relics = match (s.ghost, s.relics.is_empty()) {
+        (Some(g), _) => {
+            let (gap, word) = (s.time - g, if s.time <= g { "ahead of" } else { "behind" });
+            format!("{:.2} seconds {word} your ghost", gap.abs())
+        }
+        (None, true) => "No relics carried".to_string(),
+        (None, false) => s.relics.join("   "),
     };
     for (i, line) in ui
         .wrap(FontId::Body, 24.0, 600.0, &relics)
@@ -519,11 +578,14 @@ pub fn death(
     );
     rule(ui, cx, 340.0, 300.0, e);
     stats(ui, cx, 404.0, s, e);
-    let items = [
-        ("Climb Again", Choice::Restart, true),
-        ("Return to Title", Choice::Title, true),
-    ];
-    let out = list(ui, m, input, dt, &items, (cx, 740.0), 40.0, true);
+    let mut items = vec![(s.again.unwrap_or("Climb Again"), Choice::Restart, true)];
+    if s.at_warden {
+        items[0].0 = "Face the Warden Again";
+        items.push(("Climb from the Foot", Choice::FromFoot, true));
+    }
+    items.push(("Return to Title", Choice::Title, true));
+    let y = if s.at_warden { 710.0 } else { 740.0 };
+    let out = list(ui, m, input, dt, &items, (cx, y), 38.0, true);
     hints(ui, input, &MENU_HINTS);
     out
 }
@@ -563,10 +625,10 @@ pub fn clear(
     );
     rule(ui, cx, 340.0, 300.0, e);
     stats(ui, cx, 404.0, s, e);
-    let first = if s.last_stratum {
-        ("Begin Again", Choice::NewClimb, true)
-    } else {
-        ("Ascend", Choice::NextStratum, true)
+    let first = match s.again {
+        Some(again) => (again, Choice::Restart, true),
+        None if s.last_stratum => ("Begin Again", Choice::NewClimb, true),
+        None => ("Ascend", Choice::NextStratum, true),
     };
     let items = [first, ("Return to Title", Choice::Title, true)];
     let out = list(ui, m, input, dt, &items, (cx, 740.0), 40.0, true);
@@ -590,15 +652,16 @@ mod tests {
     fn drive(p: &Progress, downs: usize) -> Option<Choice> {
         let (mut ui, mut m) = (UiBatch::default(), Menu::default());
         ui.begin(1920, 1080);
-        main_menu(&mut ui, &mut m, &UiInput::default(), p, None, 0.0, 0.3);
+        let d = &DailyCard::default();
+        main_menu(&mut ui, &mut m, &UiInput::default(), p, None, d, 0.0, 0.3);
         for _ in 0..downs {
             let down = UiInput {
                 down: true,
                 ..Default::default()
             };
-            main_menu(&mut ui, &mut m, &down, p, None, 0.0, 0.3);
+            main_menu(&mut ui, &mut m, &down, p, None, d, 0.0, 0.3);
         }
-        main_menu(&mut ui, &mut m, &confirm(), p, None, 0.0, 0.3)
+        main_menu(&mut ui, &mut m, &confirm(), p, None, d, 0.0, 0.3)
     }
 
     #[test]
@@ -610,6 +673,7 @@ mod tests {
             Choice::Continue,
             Choice::NewClimb,
             Choice::OpenStrata,
+            Choice::Daily,
             Choice::Settings,
             Choice::Quit,
         ];

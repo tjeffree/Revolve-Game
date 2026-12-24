@@ -28,6 +28,7 @@ with the GNU toolchain, a full MinGW (for example WinLibs) must be on `PATH`.
 | Dash | Left Shift | RT or B | ZR or A | R2 or Circle |
 | Grapple (hold) | L | LT or LB | ZL or L | L2 or L1 |
 | Interact | E | Y | X | Triangle |
+| Turn the tower | Q / R | D-pad or right stick | D-pad or right stick | D-pad or right stick |
 | Pause | Esc | Menu | + | Options |
 | Menu confirm / back | Enter / Esc | A / B | A / B | Cross / Circle |
 
@@ -38,10 +39,52 @@ The layout is detected automatically. If a pad presents itself to Windows as a
 generic Xbox controller, choose *Settings > Controls > Controller Layout*. Any
 key or button can be rebound there by selecting it and pressing the new one.
 
-Moves worth knowing: down + strike in the air slams (or bounces off enemies
-before the slam is unlocked), up + strike hits overhead, down + jump drops
-through a grate, and striking an enemy bolt sends it back. The pause screen
+The D-pad walks until you use the left stick; from then on it turns the tower.
+*Settings > Controls > D-Pad* fixes it either way.
+
+Moves worth knowing: down in the air slams once you have learned it, and a dash
+breaks out of the slam; before that, down + strike bounces off enemies. Up +
+strike hits overhead, down + jump drops through a grate, and striking an enemy
+bolt sends it back. The pause screen
 lists every move you own with the buttons for the device in your hands.
+
+## Turning the tower
+
+Stand still and hold left or right on the D-pad (Q or R). You and the ledge you
+are on stay put while the whole tower turns behind you, so distant ledges,
+doors, steam and guards come round to you. It runs on a wind, shown as a gear
+under your hull, that comes back when you let go. Guards lose their footing as
+it moves. A ledge left out of place drifts home a few seconds after you leave
+it. A great brass key in the wall marks a gap that is meant to be crossed this
+way.
+
+## Shots go all the way round
+
+Bolts and rails fly right round the tower. That is how to hit a shielded guard
+in the back. It also means they come home: past the far side they turn amber,
+you hear them, and they will hurt you. Jump, dash through, or strike them to
+send them round again, harder.
+
+## Wardens
+
+Each stratum ends with a Warden barring the gate. It always turns to face you,
+and its heart is always on the opposite side of the tower. Get round while it
+is committed to a blow, turn the tower, or shoot the long way. The strip under
+its health bar is the whole ring unrolled, with you in the middle. Everything it
+sends round the ring can be jumped. If you fall, you can face it again without
+repeating the climb.
+
+## Other ways to climb
+
+- **Daily Tower** (title screen): one layout, two twists and one set of gear,
+  the same for everyone on a given day (UTC).
+- **Race your ghost** (Strata Select, Interact on a stratum marked GHOST KEPT):
+  the layout of your best time, against yourself. The clock stops at the
+  Warden, so old times still compare.
+- **Sister towers:** on the first floor of each stratum a chain is moored to a
+  tower on the horizon. Ride it to a short climb where some law of nature does
+  not hold, with a shrine at the top. Fail, and the chain drags you home with
+  one plate of hull. One trip per climb.
 
 ## Reading the tower
 
@@ -69,6 +112,9 @@ lists every move you own with the buttons for the device in your hands.
 | Option | Effect |
 | :-- | :-- |
 | `--stage 3 --at 40` | Practise stratum III from 40 m up; your save is untouched |
+| `--stage 3 --at 103.9` | Go straight to its Warden (use the height of its top floor) |
+| `--stage 3 --scene tower` | Visit its sister tower |
+| `--scene daily --day 20811` | The daily tower of a given day, counted from 1970 |
 | `--autoplay` | Watch the built-in climber |
 | `--dev` | F1-F7 toggle movement tech, F8 repairs, F9 clears |
 | `--headless --scene title --screenshot out.png` | Render any screen offscreen |
@@ -91,10 +137,13 @@ src/game/pieces.rs     generated set-pieces made from those features
 src/game/props.rs      bells, windows, doors, chains, steam, pylons, facades
 src/game/architecture.rs  shape and skin of the wall, breaches, wreckage
 src/game/horizon.rs    sister towers, traffic, weather, moonlight
+src/game/warden.rs     how the Wardens fight; `warden_view.rs` draws them
+src/game/ghost.rs      ghosts, the daily tower and its twists
 src/game/autopilot.rs  the climbing bot that proves stages can be finished
 src/ui/                menus, HUD, loading, settings and shrine screens
 assets/shaders/        WGSL
 assets/stages/         one .ron file per stratum
+assets/towers/         one .ron file per sister tower
 ```
 
 Settings and progress live in `%APPDATA%\Revolve` on Windows and
@@ -121,7 +170,9 @@ optional `piston_curve`), `Slope`, `PivotBeam`, `DrumRing`, `GearWheel`,
 
 **Around the climb**, `masonry` sets the wall's skins, cross-sections and
 breaches; `sky` sets the moon, cloud decks, weather and traffic; and `horizon`
-places the sister towers.
+places the sister towers. `warden` sets who bars the gate and how it fights,
+`mooring` says which tower the first floor's chain runs to, and `quirk` (for
+sister towers) changes gravity, makes the air slide, or calls down lightning.
 
 ## Tests
 
@@ -130,16 +181,17 @@ shaders. It also climbs 24 generated versions of every stratum, climbs every
 set-piece on its own with only the moves owned when it first appears, and plays
 each stratum from start to finish with live enemies.
 
-Two diagnostics help when changing layouts:
+Three diagnostics help when changing layouts or Wardens:
 
 ```
 REVOLVE_STAGE=3   cargo test forgiveness -- --ignored --nocapture
 REVOLVE_HOP=1,17,10 cargo test look_at_hop -- --ignored --nocapture
+cargo test duels -- --ignored --nocapture
 ```
 
 The first shows how often careless attempts at each kind of hop succeed on
 stratum IV (stages count from 0). The second prints what stands around one hop:
-stage, seed, step.
+stage, seed, step. The third times the bot against every Warden.
 
 Preview sheets of the pixel art:
 

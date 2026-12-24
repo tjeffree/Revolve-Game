@@ -14,10 +14,12 @@ use crate::game::feature_view::{self, FeatureMeshes};
 use crate::game::physics::{PLAY_OFFSET, play_radius};
 use crate::game::platforms::{Hazard, HazardKind, Look, Platform, PlatformKind, Sweep};
 use crate::game::stage::Stage;
-use crate::math::cylindrical::{CylAabb, CylPos, TowerProfile, radial, tangent};
+use crate::game::warden_view;
+use crate::math::cylindrical::{CylAabb, CylPos, TowerProfile, delta_theta, radial, tangent};
 use crate::math::rng::Rng;
 use crate::math::{lerp, smoothstep};
 use glam::{Mat4, Quat, Vec3, Vec4};
+use std::f32::consts::TAU;
 
 /// Outer edge of ledges, measured from the tower wall.
 pub const LEDGE_DEPTH: f32 = 2.30;
@@ -94,55 +96,53 @@ pub fn build(stage: &Stage) -> (StageGeometry, StageView) {
     };
     let wreckage = build_tower(&site, &mut geo, &mut lights);
     let features = feature_view::build(stage, &mut geo);
+    warden_view::bake(stage, &mut geo);
 
     let mut mesh_of = Vec::with_capacity(stage.course.platforms.len());
     for (i, p) in stage.course.platforms.iter().enumerate() {
         let b = &p.home;
-        let mut fixed = MeshBuilder::cylindrical();
+        let near = neighbours(&geo.placed, p);
+        let mut fixed = geo.start();
         rails(&mut fixed, p, profile);
-        let fixed_here = matches!(p.kind, PlatformKind::Static | PlatformKind::Wall);
-        if fixed_here && p.spin == 0.0 {
+        if p.terrace {
             let start = b.theta - b.half_theta;
             let radius = |y: f32| profile.radius_at(y);
-            let from = fixed.verts.len();
-            ledge(&mut fixed, p, start, p.surface(start), i as u64, radius);
-            if p.rise() != 0.0 {
-                fixed.shear(from, start, b.half_theta * 2.0, p.rise(), radius);
-            }
-            if p.look == Look::Gargoyle {
-                let at = world_at(profile, b.theta, b.y_max, 0.0);
-                let width = b.half_theta * 2.0 * play_radius(profile, b.y_max);
-                let eyes = stage.palette.accent.to_array();
-                let props = &mut geo.props;
-                feature_view::gargoyle(frame_at(b.theta, at), width, eyes, 0.8, &mut |k, i| {
-                    props.push((k, i));
-                });
-            }
+            ledge(&mut fixed, p, start, b.y_max, i as u64, radius);
             mesh_of.push(None);
+        } else if matches!(p.kind, PlatformKind::Static | PlatformKind::Wall) {
+            // Never moves up or down, so it can follow the wall exactly; but
+            // it may be held while the tower turns, so it is still placed.
+            let (level, span) = (b.y_max, b.half_theta * 2.0);
+            let radius = |y: f32| profile.radius_at(level + y);
+            let mut m = MeshBuilder::cylindrical();
+            m.around = near;
+            let start = p.surface(b.theta - b.half_theta) - level;
+            ledge(&mut m, p, -b.half_theta, start, i as u64, radius);
+            if p.rise() != 0.0 {
+                m.shear(0, -b.half_theta, span, p.rise(), radius);
+            }
+            mesh_of.push(Some(geo.dynamic.len()));
+            geo.dynamic.push(m);
         } else {
             // Moving meshes are built around theta 0 / y 0 at a fixed radius
             // and placed by their instance.
             let r = profile.radius_at(b.y_max);
             let mut m = MeshBuilder::cylindrical();
+            m.around = near;
             ledge(&mut m, p, -b.half_theta, 0.0, i as u64, |_| r);
             mesh_of.push(Some(geo.dynamic.len()));
             geo.dynamic.push(m);
         }
-        if !fixed.indices.is_empty() {
-            geo.chunks.push((fixed, b.y_min - 3.0, b.y_max + 3.0));
-        }
+        geo.add(fixed, b.y_min - 3.0, b.y_max + 3.0);
     }
 
-    for h in &stage.course.hazards {
-        hazard_props(&mut geo, h, profile);
-    }
     for a in &stage.course.anchors {
         // Cranes and astrolabes carry theirs on an arm.
         if a.sweep != Sweep::Fixed {
             continue;
         }
         let r = profile.radius_at(a.y);
-        let mut m = MeshBuilder::cylindrical();
+        let mut m = geo.start();
         for (w, y0, y1, out) in [(0.34, 0.50, 0.80, 1.55), (0.22, -0.9, 0.50, 0.55)] {
             m.cyl_box(
                 &CylBox::new(a.theta - w * 0.5 / r, w / r, a.y + y0, a.y + y1, -0.2, out)
@@ -151,7 +151,7 @@ pub fn build(stage: &Stage) -> (StageGeometry, StageView) {
                 profile,
             );
         }
-        geo.chunks.push((m, a.y - 1.0, a.y + 1.0));
+        geo.add(m, a.y - 1.0, a.y + 1.0);
     }
     for (theta, y) in &stage.torches {
         let base = frame_at(*theta, world_at(profile, *theta, *y, 0.0));
@@ -193,6 +193,24 @@ pub fn build(stage: &Stage) -> (StageGeometry, StageView) {
             wreckage,
         },
     )
+}
+
+/// What stands near a ledge, in the ledge's own terms: from its middle and its
+/// top. One that travels round the tower will pass everything at its height.
+fn neighbours(placed: &[CylBox], p: &Platform) -> Vec<CylBox> {
+    let b = &p.home;
+    let stays = matches!(p.kind, PlatformKind::Static | PlatformKind::Wall);
+    let close = |c: &&CylBox| c.y1 > b.y_min - 3.0 && c.y0 < b.y_max + 1.0;
+    let shift = |c: &CylBox| {
+        let mut c = *c;
+        (c.y0, c.y1) = (c.y0 - b.y_max, c.y1 - b.y_max);
+        c.theta0 -= b.theta;
+        if !stays {
+            c.span = TAU;
+        }
+        c
+    };
+    placed.iter().filter(close).map(shift).collect()
 }
 
 /// Fixed machinery that shows where a moving platform will travel.
@@ -667,14 +685,14 @@ fn arrows(
     );
 }
 
-fn hazard_props(geo: &mut StageGeometry, h: &Hazard, profile: &TowerProfile) {
+fn hazard_props(h: &Hazard, profile: &TowerProfile, out: &mut FrameData) {
     let b = &h.aabb;
     let r = play_radius(profile, b.y_min);
     let width = b.half_theta * 2.0 * r;
     let base = |theta: f32, off: f32| frame_at(theta, world_at(profile, theta, b.y_min, off));
     let mut add = |prim, frame: Mat4, at: Vec3, scale: Vec3, rgb: [f32; 3], mat| {
         let m = frame * Mat4::from_scale_rotation_translation(scale, Quat::IDENTITY, at);
-        geo.props.push((prim, LocalInstance::new(m, mat, rgb, 0.0)));
+        out.part(prim, LocalInstance::new(m, mat, rgb, 0.0));
     };
     match h.kind {
         HazardKind::Spikes => {
@@ -807,15 +825,18 @@ impl StageView {
         let mut lights = Vec::new();
         let mut statues = Vec::new();
         // On the dark face the tower's own fires do all the work.
-        let moon = stage.def.sky.moonlight(out.cam_theta);
+        let moon = stage.def.sky.moonlight(out.cam_theta + out.turn);
         let fires = lerp(1.35, 0.85, moon);
         for (p, mesh) in course.platforms.iter().zip(&self.mesh_of) {
             let Some(mesh) = *mesh else { continue };
             let y = p.aabb.y_max - p.dy * (1.0 - alpha);
-            if !near(y, 0.0) {
+            let tall = p.home.y_max - p.home.y_min;
+            let theta = p.aabb.theta - p.dtheta * (1.0 - alpha);
+            // Nothing round the back is worth drawing either.
+            let away = delta_theta(out.cam_theta, theta).abs() - p.home.half_theta;
+            if !near(y, tall) || away > 1.9 {
                 continue;
             }
-            let theta = p.aabb.theta - p.dtheta * (1.0 - alpha);
             // Bricks shudder before they slide away, as cracked stone does.
             let going = matches!(p.kind, PlatformKind::Piston { .. }) && p.firm_for(t) < 0.6;
             let stress = p.stress();
@@ -833,10 +854,9 @@ impl StageView {
             }
             // Beams swing about their middle; everything else is level.
             let level = p.home.y_max;
-            let (y, climb) = if p.rise() == 0.0 {
-                (y, 0.0)
-            } else {
-                (level, p.rise() / (2.0 * p.home.half_theta))
+            let (y, climb) = match p.kind {
+                PlatformKind::Tilt { .. } => (level, p.rise() / (2.0 * p.home.half_theta)),
+                _ => (y, 0.0),
             };
             // Loose masonry does not follow the wall as it falls.
             let bulge = if p.is_falling() {
@@ -896,6 +916,7 @@ impl StageView {
         self.draw_wreckage(stage, time, out, &mut lights);
 
         for h in course.hazards.iter().filter(|h| near(h.aabb.y_min, 3.0)) {
+            hazard_props(h, profile, out);
             draw_hazard(h, stage, time, out);
         }
         for (i, a) in course.anchors.iter().enumerate() {
@@ -1115,5 +1136,184 @@ fn draw_hazard(h: &Hazard, stage: &Stage, time: f32, out: &mut FrameData) {
                 out.light(at(b.theta, b.y_min + 0.7), 5.5, glow * 4.0);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::game::stage::{STAGE_COUNT, expand, stage_def, tower_def};
+    use std::collections::BTreeMap;
+
+    /// The five faces of a box that are ever drawn facing out, as (direction,
+    /// position); arcs are in metres at radius `R`.
+    const R: f32 = 16.0;
+    fn faces(b: &CylBox) -> [(usize, f32, f32); 5] {
+        [
+            (0, -1.0, b.theta0 * R),
+            (0, 1.0, (b.theta0 + b.span) * R),
+            (1, -1.0, b.y0),
+            (1, 1.0, b.y1),
+            (2, 1.0, b.outer),
+        ]
+    }
+
+    fn extent(b: &CylBox, axis: usize) -> (f32, f32) {
+        match axis {
+            0 => (b.theta0 * R, (b.theta0 + b.span) * R),
+            1 => (b.y0, b.y1),
+            _ => (b.inner, b.outer),
+        }
+    }
+
+    /// Middle of the patch where a face of `a` and one of `b` share a plane
+    /// and point the same way, if there is one worth seeing.
+    fn clash(a: &CylBox, b: &CylBox) -> Option<(usize, [f32; 3])> {
+        // The same bearing may be written a whole turn apart.
+        let mut b = *b;
+        let apart = (a.theta0 + a.span * 0.5) - (b.theta0 + b.span * 0.5);
+        b.theta0 += (apart / TAU).round() * TAU;
+        let b = &b;
+        let ring = a.span.max(b.span) > TAU - 1e-3;
+        for (axis, dir, at) in faces(a) {
+            for (axis2, dir2, at2) in faces(b) {
+                let gap = if axis == 2 { 0.006 } else { 0.003 };
+                if axis != axis2 || dir != dir2 || (at - at2).abs() > gap || (axis == 0 && ring) {
+                    continue;
+                }
+                let mut mid = [0.0; 3];
+                mid[axis] = at + dir * 0.03;
+                let wide = (0..3).filter(|k| *k != axis).all(|k| {
+                    let ((a0, a1), (b0, b1)) = (extent(a, k), extent(b, k));
+                    let (lo, hi) = (a0.max(b0), a1.min(b1));
+                    mid[k] = (lo + hi) * 0.5;
+                    hi - lo > 0.04
+                });
+                if wide {
+                    return Some((axis, mid));
+                }
+            }
+        }
+        None
+    }
+
+    fn holds(b: &CylBox, p: &[f32; 3]) -> bool {
+        let turned = |k: f32| {
+            (0..3).all(|i| {
+                let (lo, hi) = extent(b, i);
+                let at = p[i] + if i == 0 { k * TAU * R } else { 0.0 };
+                lo < at && at < hi
+            })
+        };
+        [-1.0, 0.0, 1.0].into_iter().any(turned)
+    }
+
+    /// Clashes that show, by the kinds of thing involved.
+    fn flicker(stage: &Stage) -> BTreeMap<String, usize> {
+        let (geo, view) = build(stage);
+        let mut all: Vec<(String, CylBox)> = Vec::new();
+        all.extend(geo.placed.iter().map(|b| ("fixed".to_string(), *b)));
+        for (p, mesh) in stage.course.platforms.iter().zip(&view.mesh_of) {
+            let Some(mesh) = *mesh else { continue };
+            let kind = format!("{:?}", p.kind);
+            let kind = kind.split([' ', '{']).next().unwrap();
+            let tag = format!("{kind}/{:?}/{}", p.look, p.solid);
+            all.extend(geo.dynamic[mesh].placed.iter().map(|b| {
+                let mut b = *b;
+                b.theta0 += p.aabb.theta;
+                b.y0 += p.aabb.y_max;
+                b.y1 += p.aabb.y_max;
+                (tag.clone(), b)
+            }));
+        }
+        for (_, b) in &mut all {
+            b.theta0 = b.theta0.rem_euclid(TAU);
+        }
+        all.sort_by(|a, b| a.1.y0.total_cmp(&b.1.y0));
+        let mut found = BTreeMap::new();
+        for (i, (ta, a)) in all.iter().enumerate() {
+            for (tb, b) in &all[i + 1..] {
+                if b.y0 > a.y1 + 0.01 {
+                    break;
+                }
+                let Some((axis, at)) = clash(a, b) else {
+                    continue;
+                };
+                // A sliding ledge lines up with things only as it passes them.
+                let passing =
+                    |t: &str| !["fixed", "Static", "Wall"].iter().any(|s| t.starts_with(s));
+                if axis == 0 && ta != tb && (passing(ta) || passing(tb)) {
+                    continue;
+                }
+                if all.iter().any(|(_, c)| holds(c, &at)) {
+                    continue;
+                }
+                let axis = ["end", "level", "front"][axis];
+                let look = |b: &CylBox| format!("{:?}{:?}", b.side, b.color[0]);
+                let key = format!("{axis}: {ta} {} | {tb} {}", look(a), look(b));
+                *found.entry(key).or_insert(0) += 1;
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn a_part_that_shares_a_plane_is_grown_by_a_hair() {
+        let slab = CylBox::new(0.0, 0.2, 0.0, 1.0, 0.0, 2.0);
+        let mut m = MeshBuilder::cylindrical();
+        m.cyl_box_at(&slab, |_| 15.0);
+        // The same shape again, one apart from it, and one a whole turn away.
+        m.cyl_box_at(&slab, |_| 15.0);
+        m.cyl_box_at(
+            &CylBox {
+                theta0: 1.0,
+                ..slab
+            },
+            |_| 15.0,
+        );
+        m.cyl_box_at(
+            &CylBox {
+                theta0: TAU,
+                ..slab
+            },
+            |_| 15.0,
+        );
+        assert_eq!((m.placed[0], m.placed[2].theta0), (slab, 1.0));
+        assert_eq!(m.placed[2].outer, slab.outer);
+        for (i, j) in [(0, 1), (0, 3), (1, 3)] {
+            assert!(clash(&m.placed[i], &m.placed[j]).is_none(), "{i} and {j}");
+        }
+        assert!(m.placed.iter().all(|b| b.outer < 2.04 && b.y1 < 1.02));
+    }
+
+    /// Every tower and sister tower, checked for faces that would flicker.
+    #[test]
+    fn no_two_surfaces_share_a_plane() {
+        let mut total: BTreeMap<String, usize> = BTreeMap::new();
+        std::thread::scope(|s| {
+            let jobs: Vec<_> = (0..STAGE_COUNT * 2)
+                .map(|i| {
+                    s.spawn(move || {
+                        let k = i / 2;
+                        let def = if i % 2 == 0 {
+                            stage_def(k)
+                        } else {
+                            tower_def(k)
+                        };
+                        flicker(&expand(k, &def, 0))
+                    })
+                })
+                .collect();
+            for j in jobs {
+                for (k, n) in j.join().unwrap() {
+                    *total.entry(k).or_insert(0) += n;
+                }
+            }
+        });
+        let sum: usize = total.values().sum();
+        for (k, n) in &total {
+            println!("{n:5} {k}");
+        }
+        assert_eq!(sum, 0, "surfaces that will flicker");
     }
 }

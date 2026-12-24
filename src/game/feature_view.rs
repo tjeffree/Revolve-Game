@@ -153,7 +153,7 @@ pub fn build(stage: &Stage, geo: &mut StageGeometry) -> FeatureMeshes {
     for a in &stage.course.anchors {
         if a.sweep != Sweep::Fixed {
             // The rail a crane slews along, or an astrolabe's ring.
-            let mut m = MeshBuilder::cylindrical();
+            let mut m = geo.start();
             let (t0, span) = match a.sweep {
                 Sweep::Crane { amp, .. } => (a.home - amp - 0.08, amp * 2.0 + 0.16),
                 _ => (0.0, TAU),
@@ -167,7 +167,7 @@ pub fn build(stage: &Stage, geo: &mut StageGeometry) -> FeatureMeshes {
                     &stage.profile,
                 );
             }
-            geo.chunks.push((m, a.y + 0.8, a.y + 1.5));
+            geo.add(m, a.y + 0.8, a.y + 1.5);
         }
     }
     out
@@ -178,7 +178,7 @@ fn socket(stage: &Stage, geo: &mut StageGeometry, p: &Platform) {
     let (b, r) = (&p.home, stage.profile.radius_at(p.home.y_max));
     let (t0, span) = (b.theta - b.half_theta, b.half_theta * 2.0);
     let w = 0.16 / r;
-    let mut m = MeshBuilder::cylindrical();
+    let mut m = geo.start();
     let mut bar = |t: f32, s: f32, y0: f32, y1: f32| {
         m.cyl_box(
             &CylBox::new(t, s, y0, y1, ROOT, 0.22)
@@ -192,7 +192,7 @@ fn socket(stage: &Stage, geo: &mut StageGeometry, p: &Platform) {
     bar(t0 - w, span + w * 2.0, b.y_min - 0.18, b.y_min - 0.03);
     bar(t0 - w, w * 0.8, b.y_min - 0.1, b.y_max + 0.1);
     bar(t0 + span + w * 0.2, w * 0.8, b.y_min - 0.1, b.y_max + 0.1);
-    geo.chunks.push((m, b.y_min - 0.2, b.y_max + 0.2));
+    geo.add(m, b.y_min - 0.2, b.y_max + 0.2);
 }
 
 /// Post and hub that a beam rocks on.
@@ -366,7 +366,7 @@ fn bake_prop(
         PropKind::Window { .. } => {
             let glow = stage.palette.accent2;
             let pane = (glow * 0.9 + Vec3::splat(0.1)).to_array();
-            let mut m = MeshBuilder::cylindrical();
+            let mut m = geo.start();
             let mut slab = |half: f32, y0: f32, y1: f32, out: f32, mat, rgb: [f32; 3], e: f32| {
                 m.cyl_box(
                     &CylBox::new(
@@ -396,10 +396,10 @@ fn bake_prop(
                 slab(half, y0, y1, 0.38, Mat::Glass, pane, 3.4);
             }
             slab(1.75, -2.15, -1.9, 0.60, Mat::Ledge, [1.1; 3], 0.0);
-            geo.chunks.push((m, p.y - 2.3, p.y + 2.8));
+            geo.add(m, p.y - 2.3, p.y + 2.8);
         }
         PropKind::Door { .. } => {
-            let mut m = MeshBuilder::cylindrical();
+            let mut m = geo.start();
             let mut slab =
                 |c: f32, half: f32, y0: f32, y1: f32, out: f32, mat, rgb: [f32; 3], e: f32| {
                     m.cyl_box(
@@ -467,7 +467,7 @@ fn bake_prop(
                 stage.palette.accent2.to_array(),
                 4.0,
             );
-            geo.chunks.push((m, p.y, p.y + 3.3));
+            geo.add(m, p.y, p.y + 3.3);
         }
         PropKind::Pylon => {
             add(
@@ -572,6 +572,18 @@ fn bake_prop(
             }
             out.facades.push((index, geo.dynamic.len()));
             geo.dynamic.push(m);
+        }
+        PropKind::Keyway => {
+            // A dark lock set deep in the wall.
+            add(
+                Prim::Gear,
+                v(0.0, 0.0, 0.05),
+                v(2.9, 2.9, 0.4),
+                id,
+                Mat::Iron,
+                [0.10, 0.10, 0.12],
+                0.0,
+            );
         }
         PropKind::Pin { .. } | PropKind::Ember => {}
     }
@@ -983,7 +995,7 @@ fn draw_prop(
                 let m = base
                     * place(
                         v(s * half * 0.7, 0.05, 0.0),
-                        v(half * 0.62, 0.07, 1.4),
+                        v(half * 0.62, 0.07, 1.36),
                         turn,
                     );
                 out.part(Prim::Box, LocalInstance::new(m, Mat::Brass, [1.4; 3], 0.0));
@@ -1023,6 +1035,41 @@ fn draw_prop(
             }
             glow(out, at + bob, 1.0, c * 0.7);
             lights.push((at + bob + away * 0.4, 5.0, c * 3.0));
+        }
+        PropKind::Keyway => {
+            // The key turns with the tower, and points the way otherwise.
+            let turn = Quat::from_rotation_z(-stage.course.turn * 3.0);
+            let wall = frame_at(p.theta, world_at(profile, p.theta, p.y, 0.35));
+            let mut part = |prim, m: Mat4, mat, rgb: [f32; 3], e: f32| {
+                out.part(prim, LocalInstance::new(wall * m, mat, rgb, e));
+            };
+            part(
+                Prim::Gear,
+                place(Vec3::ZERO, v(2.0, 2.0, 0.30), turn),
+                Mat::Brass,
+                [1.5; 3],
+                0.0,
+            );
+            part(
+                Prim::Box,
+                place(Vec3::ZERO, v(0.30, 1.7, 0.5), turn),
+                Mat::Brass,
+                [1.8; 3],
+                0.0,
+            );
+            let beat = 0.6 + 0.4 * (time * 2.6).sin();
+            let c = Vec3::new(1.0, 0.74, 0.32);
+            // Two arrowheads, one either side.
+            for s in [-1.0, 1.0] {
+                for y in [0.28f32, -0.28] {
+                    let tilt = Quat::from_rotation_z(-s * y.signum() * 0.85);
+                    let at = v(s * 1.75, y, 0.1);
+                    let m = place(at, v(0.80, 0.16, 0.16), tilt);
+                    part(Prim::Box, m, Mat::Emissive, c.to_array(), 2.6 * beat);
+                }
+            }
+            glow(out, at, 1.8, c * 0.16 * beat);
+            lights.push((at, 6.0, c * 2.2 * beat));
         }
         PropKind::Pin { .. } | PropKind::Ember | PropKind::Facade { .. } => {}
     }

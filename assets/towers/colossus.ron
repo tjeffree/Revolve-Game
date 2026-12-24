@@ -1,0 +1,51 @@
+#![enable(implicit_some, unwrap_variant_newtypes)]
+// SISTER TOWER - nothing falls as fast as it should here. Reached from stratum I.
+(
+    name: "The Unfallen",
+    numeral: "*",
+    altitude: (0.0, 180.0),
+    unlocks: [],
+    lore: [
+        "It broke in half a thousand years ago. The top half has not been told.",
+    ],
+    palette: (
+        stone_a: (0.120, 0.114, 0.122), stone_b: (0.070, 0.072, 0.088),
+        block_columns: 40.0, wetness: 0.75,
+        metal: (0.105, 0.105, 0.115), rust: 0.60,
+        accent: (1.00, 0.36, 0.08), accent2: (0.18, 0.72, 0.95),
+        fog: (0.022, 0.025, 0.042), fog_density: 0.042,
+        abyss: (1.00, 0.24, 0.04),
+        sky_top: (0.006, 0.008, 0.018), sky_low: (0.030, 0.028, 0.044), stars: 0.45, storm: 0.25,
+        key: (0.62, 0.72, 1.00), key_strength: 2.1,
+        ambient_up: (0.085, 0.100, 0.160), ambient_down: (0.060, 0.035, 0.030),
+    ),
+    decor: (ribs: 12, rib_metal: false, cornice_every: 9.5, window: Grate, window_density: 0.34, pipes: 4, brass: false),
+    masonry: (
+        faces: 0.4, skins: (Sandstone, Obsidian), blend: 0.7,
+        tiers: [(-40.0, Jagged), (24.0, Octagon), (36.0, Jagged)],
+        breaches: [(10.0, 22.0, 0.0, 2.2), (26.0, 38.0, 3.0, 5.6)], ruin: 1.0,
+    ),
+    sky: (moon: 1.2, clouds: [(-8.0, 0.9), (30.0, 0.5)], weather: [(0.0, Ash)], freighters: 0, drakes: 2),
+    quirk: Gravity(0.52),
+    horizon: [
+        (theta_anchor: 0.3, distance_factor: 0.85, silhouette: FoundryStack, emissive_color: (1.0, 0.36, 0.08), linked_chains: true),
+        (theta_anchor: 1.4, distance_factor: 0.50, silhouette: Cathedral, emissive_color: (0.9, 0.30, 0.10)),
+        (theta_anchor: 2.3, distance_factor: 0.70, silhouette: LeaningSpire, emissive_color: (0.8, 0.30, 0.12)),
+        (theta_anchor: 3.4, distance_factor: 0.95, silhouette: FoundryStack, emissive_color: (1.0, 0.30, 0.06), linked_chains: true),
+        (theta_anchor: 4.4, distance_factor: 0.45, silhouette: FoundryStack, emissive_color: (1.0, 0.42, 0.12)),
+        (theta_anchor: 5.4, distance_factor: 0.65, silhouette: LeaningSpire, emissive_color: (0.8, 0.30, 0.12)),
+    ],
+    profile: [(0.0, 11.0), (24.0, 8.5), (48.0, 13.0)],
+    rising: (delay: 9.0, speed: 0.55, max_lag: 20.0),
+    sections: [
+        (top: 46.0, shrine: 4.6, content: Procedural(
+            seed: 901,
+            gap: (3.0, 5.6), rise: (3.2, 4.6), width: (2.6, 4.2),
+            styles: [(Static, 2.0), (Crumble, 3.0)],
+            pieces: [(Cracked, 3.0), (Perch, 1.6), (Bricks, 0.8)],
+            extras: [(Roost, 0.18), (Ember, 0.08)],
+            turn: 0.3, tempo: (4.0, 5.0),
+            enemies: [(Gargoyle, 1.0)], enemy_every: 9.0,
+        )),
+    ],
+)

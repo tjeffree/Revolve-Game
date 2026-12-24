@@ -5,11 +5,13 @@ use crate::game::enemies::{Action, Enemy, Mood};
 use crate::game::loadout::{Offer, Relic};
 use crate::game::physics::play_radius;
 use crate::game::platforms::PlatformKind;
-use crate::game::player::{Intent, Tech};
-use crate::game::props::Struck;
-use crate::game::stage::EnemyKind;
+use crate::game::player::{Intent, MoveEvent, Tech};
+use crate::game::props::{Struck, WAVE_HEIGHT, WAVE_SPEED};
+use crate::game::stage::{EnemyKind, EnemySpawn};
+use crate::game::warden::{Deed, Part};
 use crate::game::world::{Event, EventKind, World};
 use crate::math::cylindrical::{CylAabb, delta_theta, wrap_theta};
+use std::f32::consts::{PI, TAU};
 
 const ATTACK_BUFFER: f32 = 0.13;
 /// Swings chain into the next combo step within this window.
@@ -71,8 +73,30 @@ pub struct Shot {
     pub friendly: bool,
     pub pierce: bool,
     pub color: [u8; 3],
+    /// Flies until it has been right round the tower.
+    pub orbits: bool,
+    /// Radians flown since it was fired or last struck.
+    pub swept: f32,
+    /// Times it has been batted back into orbit.
+    pub volley: u32,
     /// Enemies already pierced.
     hit: Vec<usize>,
+}
+
+/// An orbiting shot dies this far round, just past whoever fired it.
+const ORBIT: f32 = TAU * 1.12;
+/// From here on it is coming back, and is anybody's.
+const COMING_BACK: f32 = TAU * 0.80;
+/// Warning given before a shot arrives home, in seconds.
+const RETURN_WARNING: f32 = 0.8;
+/// Shots this far above or below the hunter are forgotten.
+const SHOT_RANGE: f32 = 32.0;
+
+impl Shot {
+    /// Past the far side of the tower.
+    pub fn is_returning(&self) -> bool {
+        self.orbits && self.swept > PI
+    }
 }
 
 impl Shot {
@@ -89,6 +113,9 @@ impl Shot {
             friendly: false,
             pierce: false,
             color: [255, 96, 60],
+            orbits: false,
+            swept: 0.0,
+            volley: 0,
             hit: vec![],
         }
     }
@@ -105,7 +132,8 @@ pub struct ArcFx {
 #[derive(Debug, Clone, Default)]
 pub struct ShrineState {
     pub used: bool,
-    pub offers: Vec<Offer>,
+    /// All it could grant, in its own order; see [`World::offers`].
+    pub line: Vec<Offer>,
 }
 
 /// The hunter's side of a fight.
@@ -136,6 +164,12 @@ impl Fight {
             recoil: 0.0,
             landed: 0,
         }
+    }
+
+    /// A slam takes over from whatever the blade was doing.
+    pub fn sheathe(&mut self) {
+        self.swing = None;
+        self.buffer = 0.0;
     }
 }
 
@@ -179,8 +213,7 @@ impl World {
         if f.buffer > 0.0 && ready && !busy {
             let airborne = self.player.ground.is_none();
             if airborne && i.y < -0.5 && self.tech.has(Tech::HeavySlam) {
-                f.buffer = 0.0;
-                f.swing = None;
+                f.sheathe();
                 self.player.start_slam();
                 return;
             }
@@ -265,11 +298,12 @@ impl World {
             let bonus = if last { 1.35 } else { 1.0 };
             self.wound(*n, st.damage * bonus, s.facing * st.knock * bonus);
         }
-        if !landed.is_empty() {
+        let duel = self.strike_warden(&area, s.id, due, st.damage);
+        if !landed.is_empty() || duel {
             let heavy = (st.damage / 4.0).min(1.0);
+            let bites = landed.len().max(1);
             self.hitstop = self.hitstop.max(0.035 + 0.05 * heavy);
-            self.fight.ammo =
-                (self.fight.ammo + 0.34 * landed.len() as f32).min(self.loadout.max_ammo());
+            self.fight.ammo = (self.fight.ammo + 0.34 * bites as f32).min(self.loadout.max_ammo());
             if s.aim == Aim::Down {
                 // Pogo off whatever was struck.
                 self.player.body.vy = 14.0;
@@ -278,7 +312,8 @@ impl World {
                 self.player.body.vy = self.player.body.vy.max(2.5);
             }
             self.fight.landed += 1;
-            if self.loadout.has(Relic::Stormglass) && self.fight.landed.is_multiple_of(3) {
+            let third = self.fight.landed.is_multiple_of(3);
+            if self.loadout.has(Relic::Stormglass) && third && !landed.is_empty() {
                 let e = &self.enemies[landed[0]];
                 let from = (e.body.theta, e.body.centre_y());
                 self.chain(from, Some(landed[0]), 2, 2.0);
@@ -314,6 +349,11 @@ impl World {
         let hits = self.stage.course.strike(area, r, dir);
         for (s, theta, y) in &hits {
             self.at(EventKind::Struck(*s), *theta, *y);
+            let fell = matches!(s, Struck::Shattered | Struck::PinSheared);
+            if fell && self.loadout.has(Relic::WreckersSeal) {
+                self.fight.ammo = self.loadout.max_ammo();
+                self.blast((*theta, *y + 2.0), 6.5, 4.0);
+            }
         }
         hits.into_iter().map(|h| h.0).collect()
     }
@@ -321,12 +361,27 @@ impl World {
     /// Bat hostile shots back where they came from.
     fn parry(&mut self, area: &CylAabb, facing: f32) {
         let mut hits = Vec::new();
-        for s in self.shots.iter_mut().filter(|s| !s.friendly) {
+        for s in &mut self.shots {
             let r = play_radius(&self.stage.profile, s.y);
-            if CylAabb::new(s.theta, 0.3 / r, s.y - 0.3, s.y + 0.3).overlaps(area) {
+            let met = CylAabb::new(s.theta, 0.3 / r, s.y - 0.3, s.y + 0.3).overlaps(area);
+            if met && s.friendly {
+                // Our own, home again: send it round harder and faster.
+                if s.swept > COMING_BACK {
+                    let speed = (s.vx.abs() * 1.12).min(70.0);
+                    (s.vx, s.vy) = (speed * facing, 0.0);
+                    s.damage *= 1.4;
+                    s.volley += 1;
+                    s.swept = 0.0;
+                    s.life = f32::MAX;
+                    s.hit.clear();
+                    hits.push((s.theta, s.y));
+                }
+            } else if met {
                 s.friendly = true;
                 s.damage = PARRY_DAMAGE;
-                s.life = 1.4;
+                // A bolt meant for the whole ring keeps going the other way.
+                s.life = if s.orbits { f32::MAX } else { 1.4 };
+                s.swept = 0.0;
                 s.color = [255, 240, 190];
                 // Straight back along its path, but never into our own face.
                 (s.vx, s.vy) = (-s.vx * 2.2, -s.vy * 2.2);
@@ -357,9 +412,10 @@ impl World {
         } else {
             1.0
         };
-        e.damage(amount * bonus, knock);
+        let dealt = amount * bonus * self.might;
+        e.damage(dealt, knock);
         let (theta, y) = (e.body.theta, e.body.centre_y());
-        self.at(EventKind::Hit(amount * bonus), theta, y);
+        self.at(EventKind::Hit(dealt), theta, y);
     }
 
     /// Lightning that leaps between the nearest enemies.
@@ -419,6 +475,9 @@ impl World {
         }
         self.hit_course(&area, self.player.facing);
         self.stage.course.jolt(b.theta, b.y, half * 3.0);
+        self.fight.next_id += 1;
+        self.strike_warden(&area, self.fight.next_id, 1, SLAM_DAMAGE);
+        self.fight.next_id += 1;
         if ballast {
             self.at(EventKind::Shockwave(half), b.theta, b.y);
         }
@@ -450,7 +509,15 @@ impl World {
         self.emit(EventKind::Shoot);
         if st.arc {
             // Prefer targets in front, but let the lightning choose.
-            if !self.chain(muzzle, None, 3, st.damage) {
+            let near = CylAabb::new(b.theta + face * 4.0 / r, 4.5 / r, b.y, b.y + 3.0);
+            self.fight.next_id += 1;
+            if self.strike_warden(&near, self.fight.next_id, 1, st.damage * 1.5) {
+                self.arcs.push(ArcFx {
+                    from: muzzle,
+                    to: (muzzle.0 + face * 6.0 / r, muzzle.1 + 0.8),
+                    life: 0.16,
+                });
+            } else if !self.chain(muzzle, None, 3, st.damage) {
                 self.arcs.push(ArcFx {
                     from: muzzle,
                     to: (muzzle.0 + face * 3.0 / r, muzzle.1 + 0.4),
@@ -473,11 +540,14 @@ impl World {
                 prev: muzzle,
                 vx: a.cos() * st.speed * face,
                 vy: a.sin() * st.speed,
-                life: st.life,
+                life: if st.orbits { f32::MAX } else { st.life },
                 damage: st.damage,
                 friendly: true,
                 pierce: st.pierce,
                 color: st.color,
+                orbits: st.orbits,
+                swept: 0.0,
+                volley: 0,
                 hit: vec![],
             });
         }
@@ -493,9 +563,25 @@ impl World {
             .map(|p| p.aabb)
             .collect();
         let mut shots = std::mem::take(&mut self.shots);
+        let here = self.player.body.y;
         for s in &mut shots {
             s.prev = (s.theta, s.y);
             s.life -= dt;
+            if s.orbits {
+                let before = s.swept;
+                let rate = s.vx.abs() / play_radius(&self.stage.profile, s.y);
+                s.swept += rate * dt;
+                // A rising whine as one of our own comes home.
+                let warn = TAU - rate * RETURN_WARNING;
+                let level = (s.y - here - 0.9).abs() < 2.0;
+                if before < warn && s.swept >= warn && level && !self.loadout.has(Relic::CometCore)
+                {
+                    self.at(EventKind::Incoming, s.theta, s.y);
+                }
+                if s.swept > ORBIT || (s.y - here).abs() > SHOT_RANGE {
+                    s.life = 0.0;
+                }
+            }
             // Sub-step fast rounds so they cannot skip past a target.
             let steps = ((s.vx.hypot(s.vy) * dt) / 0.3).ceil().max(1.0) as u32;
             let h = dt / steps as f32;
@@ -513,7 +599,9 @@ impl World {
                 } else if !self.hit_course(&b, s.vx.signum()).is_empty() {
                     // Anyone's shot will do: turrets can be baited into it.
                     s.life = if s.pierce { s.life } else { 0.0 };
-                } else if s.friendly {
+                } else if s.friendly && self.shot_vs_warden(s, &b) {
+                    s.life = if s.pierce { s.life } else { 0.0 };
+                } else if s.friendly && !self.is_our_own_undoing(s) {
                     self.shot_vs_enemies(s, &b);
                 } else if self.player_box().overlaps(&b) {
                     // Dashing through a bolt leaves it flying.
@@ -530,6 +618,14 @@ impl World {
         self.shots = shots;
     }
 
+    /// A shot of the hunter's that is about to hit the hunter in the back.
+    fn is_our_own_undoing(&self, s: &Shot) -> bool {
+        let r = play_radius(&self.stage.profile, s.y);
+        s.swept > COMING_BACK
+            && !self.loadout.has(Relic::CometCore)
+            && (delta_theta(s.theta, self.player.body.theta) * r).abs() < 0.8
+    }
+
     fn shot_vs_enemies(&mut self, s: &mut Shot, b: &CylAabb) {
         for n in 0..self.enemies.len() {
             let e = &self.enemies[n];
@@ -542,11 +638,128 @@ impl World {
                 self.at(EventKind::Blocked, s.theta, s.y);
                 return;
             }
-            self.wound(n, s.damage, s.vx.signum() * 2.5);
+            let comet = s.is_returning() && self.loadout.has(Relic::CometCore);
+            let damage = s.damage * if comet { 2.0 } else { 1.0 };
+            self.wound(n, damage, s.vx.signum() * 2.5);
             self.hitstop = self.hitstop.max(0.02);
             if !s.pierce {
                 s.life = 0.0;
                 return;
+            }
+        }
+    }
+
+    // --- The Warden -----------------------------------------------------------
+
+    /// Land a blow on whatever part of the Warden `area` covers.
+    fn strike_warden(&mut self, area: &CylAabb, id: u32, due: u32, damage: f32) -> bool {
+        let Some(k) = &mut self.warden else {
+            return false;
+        };
+        let r = play_radius(&self.stage.profile, k.y);
+        let Some((part, theta)) = k.struck_part(area, r) else {
+            return false;
+        };
+        if !k.may_hit(id, due) {
+            return false;
+        }
+        let mut deeds = Vec::new();
+        let done = k.wound(part, damage * self.might, &mut deeds);
+        let y = k.y + 1.6;
+        self.at(EventKind::Hit(done), theta, y);
+        if part == Part::Plate {
+            self.at(EventKind::Blocked, theta, y);
+        }
+        self.warden_deeds(deeds);
+        true
+    }
+
+    fn shot_vs_warden(&mut self, s: &mut Shot, b: &CylAabb) -> bool {
+        /// Stands for the Warden in a shot's list of things already hit.
+        const WARDEN: usize = usize::MAX;
+        if s.hit.contains(&WARDEN) {
+            return false;
+        }
+        self.fight.next_id += 1;
+        let comet = s.is_returning() && self.loadout.has(Relic::CometCore);
+        let damage = s.damage * if comet { 2.0 } else { 1.0 };
+        let hit = self.strike_warden(b, self.fight.next_id, 1, damage);
+        if hit {
+            s.hit.push(WARDEN);
+        }
+        hit
+    }
+
+    pub fn step_warden(&mut self, dt: f32) {
+        let me = self.player_box();
+        let Some(k) = &mut self.warden else { return };
+        let mut deeds = Vec::new();
+        let b = self.player.body;
+        let r = play_radius(&self.stage.profile, k.y);
+        if self.player.ground.is_some() && b.y > k.y - 0.01 {
+            k.wake(&mut deeds);
+        }
+        k.step((b.theta, b.y), r, dt, &mut deeds);
+        let hit = k.hits(&me, r, dt);
+        if let Some(side) = hit {
+            self.hurt(1, side * 7.0, 8.0);
+        }
+        self.warden_deeds(deeds);
+    }
+
+    fn warden_deeds(&mut self, deeds: Vec<Deed>) {
+        let Some(k) = &self.warden else { return };
+        let (theta, y, r) = (k.theta, k.y, play_radius(&self.stage.profile, k.y));
+        for d in deeds {
+            let at = match d {
+                Deed::Impact(t) | Deed::Summon(t) => t,
+                _ => theta,
+            };
+            self.at(EventKind::Warden(d), at, y);
+            match d {
+                Deed::Bolt(dir) => {
+                    let from = wrap_theta(theta + dir * 3.0 / r);
+                    self.shots.push(Shot {
+                        theta: from,
+                        y: y + 0.95,
+                        prev: (from, y + 0.95),
+                        vx: dir * 12.5,
+                        vy: 0.0,
+                        life: f32::MAX,
+                        damage: 1.0,
+                        friendly: false,
+                        pierce: false,
+                        color: [255, 96, 60],
+                        orbits: true,
+                        swept: 0.0,
+                        volley: 0,
+                        hit: vec![],
+                    });
+                }
+                Deed::Summon(t) => {
+                    let wings = self.enemies.iter().filter(|e| e.is_adrift()).count();
+                    if wings < 2 {
+                        let spawn = EnemySpawn {
+                            kind: EnemyKind::Gargoyle,
+                            theta: t,
+                            y: y + 4.0,
+                            asleep: None,
+                        };
+                        let (course, profile) = (&self.stage.course, &self.stage.profile);
+                        let e = Enemy::spawn(&spawn, self.stage.index, course, profile);
+                        self.enemies.push(e);
+                    }
+                }
+                Deed::Fallen => {
+                    self.slain += 1;
+                    self.shots.retain(|s| s.friendly);
+                    self.hull = (self.hull + 1).min(self.max_hull);
+                    self.fight.ammo = self.loadout.max_ammo();
+                    self.hitstop = 0.35;
+                    self.player.iframes = self.player.iframes.max(3.0);
+                }
+                Deed::Roar => self.hitstop = self.hitstop.max(0.16),
+                _ => {}
             }
         }
     }
@@ -588,6 +801,9 @@ impl World {
                             friendly: false,
                             pierce: false,
                             color: [255, 96, 60],
+                            orbits: false,
+                            swept: 0.0,
+                            volley: 0,
                             hit: vec![],
                         });
                     }
@@ -629,19 +845,108 @@ impl World {
         }
     }
 
+    // --- Relics that wake the architecture --------------------------------------
+
+    /// Wound every living enemy within `reach` metres of a point.
+    fn blast(&mut self, (theta, y): (f32, f32), reach: f32, damage: f32) {
+        let r = play_radius(&self.stage.profile, y);
+        for n in 0..self.enemies.len() {
+            let e = &self.enemies[n].body;
+            let dx = delta_theta(theta, e.theta) * r;
+            if dx.hypot(e.centre_y() - y) < reach {
+                self.wound(n, damage, dx.signum() * 6.0);
+            }
+        }
+    }
+
+    /// Bell rings bite whatever they pass, with the Bellringer's Cuff.
+    pub fn step_rings(&mut self, dt: f32) {
+        if !self.loadout.has(Relic::BellringersCuff) {
+            return;
+        }
+        let waves = self.stage.course.waves.clone();
+        for w in waves {
+            let (front, before) = (w.front(), w.front() - WAVE_SPEED * dt);
+            for n in 0..self.enemies.len() {
+                let e = &self.enemies[n].body;
+                let d = delta_theta(w.theta, e.theta).abs();
+                if d > before && d <= front && (e.y - w.y).abs() < WAVE_HEIGHT {
+                    self.wound(n, 3.0, 0.0);
+                }
+            }
+        }
+    }
+
+    /// Relics that answer the hunter's own movement.
+    pub fn relics_on_move(&mut self, m: MoveEvent) {
+        let b = self.player.body;
+        let at = (b.theta, b.centre_y());
+        match m {
+            MoveEvent::Warp(_) if self.loadout.has(Relic::GlaziersEye) => {
+                for k in 0..8 {
+                    let a = TAU * (k as f32 + 0.5) / 8.0;
+                    self.shots.push(Shot {
+                        theta: at.0,
+                        y: at.1,
+                        prev: at,
+                        vx: a.cos() * 26.0,
+                        vy: a.sin() * 26.0,
+                        life: 0.32,
+                        damage: 2.0,
+                        friendly: true,
+                        pierce: true,
+                        color: [170, 235, 255],
+                        orbits: false,
+                        swept: 0.0,
+                        volley: 0,
+                        hit: vec![],
+                    });
+                }
+            }
+            MoveEvent::ChainJump(_) if self.loadout.has(Relic::ConductorLinks) => {
+                self.chain(at, None, 3, 2.5);
+            }
+            MoveEvent::Thrown(_) => self.heated = self.loadout.has(Relic::BoilerHeart),
+            MoveEvent::Land(_) if self.heated => {
+                self.heated = false;
+                self.slam_impact();
+                self.at(EventKind::Shockwave(SLAM_RADIUS / 14.0), b.theta, b.y);
+            }
+            _ => {}
+        }
+    }
+
     // --- Shrines ----------------------------------------------------------------
 
     /// The unused shrine the hunter is standing at.
     pub fn shrine_in_reach(&self) -> Option<usize> {
         self.player.ground?;
+        // A shrine on the Warden's own floor is part of the prize.
+        let held = self.warden.as_ref().is_some_and(|k| k.stands());
         self.stage.shrines.iter().enumerate().position(|(i, s)| {
             !self.shrines[i].used
+                && !(held && s.y >= self.stage.height)
                 && (s.y - self.player.body.y).abs() < 0.5
                 && self.arc_to(s.theta).abs() < SHRINE_REACH
         })
     }
 
     /// Accept an offer (or repairs, when `None`) from shrine `i`.
+    /// What shrine `i` has for the hunter as they are equipped now: never
+    /// anything they already carry, wherever they found it.
+    pub fn offers(&self, i: usize) -> Vec<Offer> {
+        Offer::pick(&self.shrines[i].line, &self.loadout)
+    }
+
+    /// Bring hull and wind into line with what is carried. Extra plates come
+    /// already fitted.
+    pub fn refit(&mut self) {
+        let max = self.plates + self.loadout.bonus_hull();
+        self.hull = (self.hull + (max - self.max_hull).max(0)).min(max);
+        self.max_hull = max;
+        self.player.max_torque = self.loadout.torque() * self.wind;
+    }
+
     pub fn commune(&mut self, i: usize, offer: Option<Offer>) {
         if self.shrines[i].used {
             return;
@@ -650,11 +955,7 @@ impl World {
         match offer {
             Some(o) => {
                 self.loadout.take(o);
-                let max = crate::game::world::BASE_HULL + self.loadout.bonus_hull();
-                if max > self.max_hull {
-                    self.hull += max - self.max_hull;
-                    self.max_hull = max;
-                }
+                self.refit();
                 self.fight.ammo = self.loadout.max_ammo();
             }
             None => self.hull = (self.hull + 2).min(self.max_hull),
@@ -735,6 +1036,7 @@ mod tests {
     const IDLE: Intent = Intent {
         x: 0.0,
         y: 0.0,
+        turn: 0.0,
         jump_pressed: false,
         jump_held: false,
         dash_pressed: false,
@@ -904,6 +1206,9 @@ mod tests {
             friendly: false,
             pierce: false,
             color: [0; 3],
+            orbits: false,
+            swept: 0.0,
+            volley: 0,
             hit: vec![],
         }
     }
@@ -997,6 +1302,33 @@ mod tests {
     }
 
     #[test]
+    fn down_alone_slams_even_out_of_a_strike() {
+        let down = Intent { y: -1.0, ..IDLE };
+        for (stage, slams) in [(0, false), (1, true)] {
+            let foes = [(EnemyKind::Turret, 1.5, 0.0)];
+            let mut w = arena(stage, Loadout::default(), &foes);
+            w.player.body.y = 5.0;
+            w.step(&ATTACK, SIM_DT);
+            assert!(w.fight.swing.is_some());
+            w.step(&down, SIM_DT);
+            assert_eq!(w.player.is_slamming(), slams, "stage {stage}");
+            run(&mut w, 0.15, down);
+            assert_eq!(w.fight.swing.is_none(), slams, "stage {stage}");
+            run(&mut w, 0.5, down);
+            let hit = count(&w, |e| matches!(e, EventKind::Hit(_)));
+            assert_eq!(hit, slams as usize, "stage {stage}");
+        }
+        // A tap during the freeze after a hit still counts.
+        let mut w = arena(1, Loadout::default(), &[]);
+        w.player.body.y = 6.0;
+        w.step(&IDLE, SIM_DT);
+        w.hitstop = 0.08;
+        run(&mut w, 0.03, down);
+        run(&mut w, 0.10, IDLE);
+        assert!(w.player.is_slamming(), "the tap was swallowed");
+    }
+
+    #[test]
     fn down_strike_pogos_before_slam_is_learned() {
         let mut w = arena(0, Loadout::default(), &[(EnemyKind::Turret, 0.0, 0.0)]);
         w.player.body.y = 2.6;
@@ -1038,6 +1370,31 @@ mod tests {
     }
 
     #[test]
+    fn a_shrine_never_offers_what_is_already_carried() {
+        let mut later = 0;
+        for stage in 0..6 {
+            for seed in 0..12 {
+                let s = expand(stage, &stage_def(stage), seed);
+                for card in 0..3 {
+                    let mut w = World::new(s.clone(), tech_through(stage), Loadout::default());
+                    for i in 0..w.shrines.len() {
+                        let o = w.offers(i);
+                        assert_eq!(o.len(), 3, "stage {stage} seed {seed} shrine {i}");
+                        assert_eq!(o, w.offers(i), "the cards must hold still");
+                        for x in &o {
+                            let held = w.loadout.owns(*x);
+                            assert!(!held, "stage {stage} seed {seed}: {} again", x.name());
+                        }
+                        w.commune(i, Some(o[card]));
+                        later += (i > 0) as u32;
+                    }
+                }
+            }
+        }
+        assert!(later > 0, "no stage has a second shrine to check");
+    }
+
+    #[test]
     fn shrines_grant_one_choice_and_repairs_heal() {
         let mut w = arena(0, Loadout::default(), &[]);
         let s = w.stage.shrines[0];
@@ -1045,7 +1402,7 @@ mod tests {
         w.player.place(s.theta, s.y);
         run(&mut w, 0.1, IDLE);
         let i = w.shrine_in_reach().expect("standing at the shrine");
-        assert_eq!(w.shrines[i].offers.len(), 3);
+        assert_eq!(w.offers(i).len(), 3);
         w.commune(i, Some(Offer::Relic(Relic::ReinforcedHull)));
         assert_eq!((w.hull, w.max_hull), (BASE_HULL + 2, BASE_HULL + 2));
         assert!(w.shrine_in_reach().is_none(), "one blessing each");

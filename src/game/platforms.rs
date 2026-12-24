@@ -35,6 +35,10 @@ pub const FLING_SPEED: f32 = 21.5;
 const SLAB_IMPACT: f32 = 23.0;
 /// Seconds a slammed piston stays out.
 const PISTON_FORCED: f32 = 2.4;
+/// A ledge left out of place by a turn waits this long, then drifts back at
+/// this many radians per second.
+const SETTLE_AFTER: f32 = 4.0;
+const SETTLE_SPEED: f32 = 0.16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 pub enum PlatformKind {
@@ -183,6 +187,10 @@ pub struct Platform {
     dropping: bool,
     /// Seconds a shaken piston is held out.
     forced: f32,
+    /// Radians it has been held back while the tower turned behind it.
+    pub turned: f32,
+    /// Seconds since anyone stood on it.
+    idle: f32,
 }
 
 impl Platform {
@@ -217,6 +225,8 @@ impl Platform {
             down: 0.0,
             dropping: false,
             forced: 0.0,
+            turned: 0.0,
+            idle: 0.0,
         };
         p.aabb = p.pose(0.0);
         p
@@ -253,7 +263,7 @@ impl Platform {
     pub fn pose(&self, t: f32) -> CylAabb {
         let mut b = self.home;
         let mut lift = self.shift;
-        b.theta += self.spin * t;
+        b.theta += self.spin * t + self.turned;
         match self.kind {
             PlatformKind::Slide { amp, period, phase } => {
                 b.theta += amp * (TAU * t / period + phase).sin();
@@ -432,6 +442,11 @@ impl Platform {
         self.fire = None;
         self.since_burst += dt;
         self.forced = (self.forced - dt).max(0.0);
+        self.idle += dt;
+        if self.idle > SETTLE_AFTER {
+            // Whatever was held back creeps home, so the way up always mends.
+            self.turned = approach(self.turned, 0.0, SETTLE_SPEED * dt);
+        }
         if self.still > 0.0 {
             self.still -= dt;
             self.lag += dt;
@@ -542,6 +557,7 @@ impl Platform {
     /// Someone is standing here, having landed at `impact` m/s (0 if already
     /// standing). Returns true when that starts a collapse.
     fn press(&mut self, theta: f32, impact: f32) -> bool {
+        self.idle = 0.0;
         match self.kind {
             PlatformKind::Crumble | PlatformKind::Fall if self.state == State::Rest => {
                 self.state = State::Shaking(0.0);
@@ -597,6 +613,8 @@ pub struct Hazard {
     pub period: f32,
     pub duty: f32,
     pub offset: f32,
+    /// The ledge it is fixed to, and its bearing from the middle of that.
+    pub on: Option<(u32, f32)>,
 }
 
 /// Seconds of visible warning before a cycling hazard fires.
@@ -682,6 +700,14 @@ pub struct Course {
     pub props: Vec<Prop>,
     pub waves: Vec<Wave>,
     pub time: f32,
+    /// How far the tower has been turned against the sky, in radians. The
+    /// simulation runs in the tower's own frame, so it is the player, their
+    /// foothold, the camera and the horizon that move, the other way.
+    pub turn: f32,
+    /// Pull of the ground, where 1 is ordinary, and a sideways slide in m/s²
+    /// for anyone in the air: sister towers have their own ideas.
+    pub gravity: f32,
+    pub lean: f32,
     solids: Vec<Solid>,
     /// Only these platforms are being simulated; `None` means all of them.
     live: Option<Vec<u32>>,
@@ -705,7 +731,19 @@ impl Course {
         self.rebuild_solids();
     }
 
-    pub fn new(platforms: Vec<Platform>, hazards: Vec<Hazard>, anchors: Vec<Anchor>) -> Self {
+    pub fn new(platforms: Vec<Platform>, mut hazards: Vec<Hazard>, anchors: Vec<Anchor>) -> Self {
+        // Spikes and jets belong to the ledge beneath them.
+        for h in &mut hazards {
+            let under = |p: &Platform| {
+                !p.terrace
+                    && (p.home.y_max - h.aabb.y_min).abs() < 0.3
+                    && p.home.contains_theta(h.aabb.theta)
+            };
+            h.on = platforms.iter().position(under).map(|i| {
+                let mid = platforms[i].home.theta;
+                (i as u32, delta_theta(mid, h.aabb.theta))
+            });
+        }
         let mut c = Self {
             platforms,
             hazards,
@@ -713,6 +751,9 @@ impl Course {
             props: Vec::new(),
             waves: Vec::new(),
             time: 0.0,
+            turn: 0.0,
+            gravity: 1.0,
+            lean: 0.0,
             solids: Vec::new(),
             live: None,
         };
@@ -780,8 +821,36 @@ impl Course {
                 }
             }
         }
+        for h in &mut self.hazards {
+            if let Some((id, off)) = h.on {
+                h.aabb.theta = wrap_theta(self.platforms[id as usize].aabb.theta + off);
+            }
+        }
         self.rebuild_solids();
         fallen
+    }
+
+    /// Turn the tower by `by` radians (positive is to the right) round
+    /// whoever stands on `ground`, which is held still. Returns true if that
+    /// is a floor, where the player has to be held in place instead.
+    pub fn turn_by(&mut self, ground: Option<u32>, by: f32) -> bool {
+        self.turn += by;
+        let Some(id) = ground else { return true };
+        let Some(g) = self.platforms.get(id as usize) else {
+            return true;
+        };
+        if g.terrace {
+            return true;
+        }
+        // A turning ring is held as a whole, not one segment of it.
+        let ring = g.turns().then_some((g.home.y_max, g.spin, g.kind));
+        for (i, p) in self.platforms.iter_mut().enumerate() {
+            let held = i as u32 == id || ring == Some((p.home.y_max, p.spin, p.kind));
+            if held {
+                p.turned = delta_theta(0.0, wrap_theta(p.turned - by));
+            }
+        }
+        false
     }
 
     fn step_waves(&mut self, dt: f32) {
@@ -1023,6 +1092,7 @@ mod tests {
             period: 3.0,
             duty: 0.4,
             offset: 0.0,
+            on: None,
         };
         assert!(h.is_active(0.1) && !h.is_active(1.5));
         assert_eq!(h.telegraph(1.5), 0.0);
@@ -1128,6 +1198,34 @@ mod tests {
         assert!(fired(1.2, 18.0));
         assert!(!fired(1.2, 6.0), "a gentle step must not");
         assert!(!fired(0.0, 18.0), "nor landing over the axle");
+    }
+
+    #[test]
+    fn a_held_ledge_keeps_its_spikes_and_creeps_home_when_left() {
+        let spikes = Hazard {
+            kind: HazardKind::Spikes,
+            aabb: CylAabb::new(1.0 + 1.0 / R, 0.2 / R, 5.0, 5.5),
+            period: 1.0,
+            duty: 1.0,
+            offset: 0.0,
+            on: None,
+        };
+        let home = CylAabb::new(1.0, 1.5 / R, 4.5, 5.0);
+        let ledge = Platform::new(PlatformKind::Static, home);
+        let mut c = Course::new(vec![ledge], vec![spikes], vec![]);
+        for _ in 0..60 {
+            c.press(0, 1.0, 0.0);
+            assert!(!c.turn_by(Some(0), 0.01), "a ledge is held, not a floor");
+            c.step(DT);
+        }
+        assert!((c.turn - 0.6).abs() < 1e-4);
+        assert!((delta_theta(1.0, c.platforms[0].aabb.theta) + 0.6).abs() < 1e-3);
+        let off = delta_theta(c.platforms[0].aabb.theta, c.hazards[0].aabb.theta);
+        assert!((off - 1.0 / R).abs() < 1e-3, "spikes left behind");
+        run(&mut c, SETTLE_AFTER - 0.5);
+        assert!((delta_theta(1.0, c.platforms[0].aabb.theta) + 0.6).abs() < 1e-3);
+        run(&mut c, 5.0);
+        assert!(delta_theta(1.0, c.platforms[0].aabb.theta).abs() < 1e-3);
     }
 
     #[test]

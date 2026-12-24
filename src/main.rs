@@ -34,12 +34,13 @@ REVOLVE
   --seed N               fix the seed for new climbs
   --stage N              practise stratum N (1-6) without touching your save
   --at Y                 start on the first ledge at height Y (metres)
+  --day N                use the daily tower of day N, counted from 1970
 
 Verification:
   --headless             render offscreen, without a window, audio or saves
   --smoke-frames N       exit after N frames
   --scene NAME           title, strata, settings[1-3], loading, play, pause,
-                         death, clear, shrine
+                         death, clear, shrine, mooring, tower, daily
   --size WxH             render size
   --screenshot FILE      save the last headless frame as a PNG
 ";
@@ -74,6 +75,7 @@ impl Cli {
                 "--seed" => cli.options.seed = Some(num(&a, &value()?)?),
                 "--smoke-frames" => cli.smoke_frames = Some(num(&a, &value()?)?),
                 "--at" => cli.at = Some(num(&a, &value()?)?),
+                "--day" => cli.options.day = Some(num(&a, &value()?)?),
                 "--screenshot" => cli.screenshot = Some(value()?.into()),
                 "--stage" => {
                     let n: usize = num(&a, &value()?)?;
@@ -95,6 +97,9 @@ impl Cli {
                         "death" => Shot::Death,
                         "clear" => Shot::Clear,
                         "shrine" => Shot::Shrine,
+                        "mooring" => Shot::Mooring,
+                        "tower" => Shot::Tower,
+                        "daily" => Shot::Daily,
                         other => return Err(format!("unknown scene '{other}'")),
                     })
                 }

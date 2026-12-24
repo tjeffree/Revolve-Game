@@ -53,6 +53,8 @@ pub struct Enemy {
     cooldown: f32,
     /// Bolted to the wall until the player comes this close (metres).
     pub asleep: Option<f32>,
+    /// Platform a guard was posted on.
+    pub ledge: Option<u32>,
 }
 
 /// What an enemy did this step.
@@ -82,8 +84,9 @@ impl Enemy {
         // Guards patrol the ledge they were posted on.
         let mut leash = 3.0 / r;
         let mut theta = s.theta;
+        let mut ledge = None;
         if s.kind == EnemyKind::Halberdier
-            && let Some(p) = course.platforms.iter().find(|p| {
+            && let Some((id, p)) = course.platforms.iter().enumerate().find(|(_, p)| {
                 !p.is_wall()
                     && (p.home.y_max - s.y).abs() < 0.3
                     && !p.terrace
@@ -91,6 +94,7 @@ impl Enemy {
             })
         {
             theta = p.home.theta;
+            ledge = Some(id as u32);
             leash = (p.home.half_theta - (half_w + 0.15) / r).max(0.0);
         }
         Self {
@@ -120,6 +124,28 @@ impl Enemy {
             haste: 1.0 - 0.05 * stage as f32,
             cooldown: 0.8,
             asleep: s.asleep,
+            ledge,
+        }
+    }
+
+    /// Shift it, post and all: its ledge moved, or the tower turned past it.
+    pub fn ride(&mut self, dtheta: f32, dy: f32) {
+        self.body.theta = wrap_theta(self.body.theta + dtheta);
+        self.home.0 = wrap_theta(self.home.0 + dtheta);
+        self.body.y += dy;
+        self.home.1 += dy;
+    }
+
+    /// On the wing, so nothing the tower does moves it.
+    pub fn is_adrift(&self) -> bool {
+        self.kind == EnemyKind::Gargoyle && self.asleep.is_none()
+    }
+
+    /// The ground has lurched under its feet.
+    pub fn unbalance(&mut self) {
+        let standing = self.kind == EnemyKind::Halberdier;
+        if standing && !matches!(self.mood, Mood::Stagger | Mood::Strike) {
+            self.enter(Mood::Stagger);
         }
     }
 

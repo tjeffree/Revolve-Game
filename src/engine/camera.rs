@@ -34,6 +34,9 @@ pub struct OrbitCamera {
     shake_time: f32,
     /// Player preference, 0..1.
     pub shake_scale: f32,
+    /// Tilt of the whole view in radians, for a tower that does not stand up
+    /// straight.
+    pub roll: f32,
 }
 
 /// Height the camera keeps the target below centre: climbers look up.
@@ -52,6 +55,7 @@ impl OrbitCamera {
             shake: 0.0,
             shake_time: 0.0,
             shake_scale: 1.0,
+            roll: 0.0,
         }
     }
 
@@ -112,7 +116,8 @@ impl OrbitCamera {
         // Aim at the play surface so pitch does not depend on tower radius.
         let look = radial(self.theta) * (self.radius + 1.0) + Vec3::Y * self.y + off * 0.7;
         let view = view::look_at_mat4(eye, look, Vec3::Y);
-        proj::directx::perspective(self.fov_y, aspect, 0.5, 420.0) * view
+        let roll = Mat4::from_rotation_z(self.roll);
+        proj::directx::perspective(self.fov_y, aspect, 0.5, 420.0) * roll * view
     }
 }
 

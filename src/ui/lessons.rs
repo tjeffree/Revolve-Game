@@ -32,10 +32,14 @@ pub enum Lesson {
     Chains,
     Window,
     Pylons,
+    Turn,
+    Heart,
 }
 
 /// Lessons that belong to a place rather than a stratum.
-const SITES: [Lesson; 6] = [
+const SITES: [Lesson; 8] = [
+    Lesson::Heart,
+    Lesson::Turn,
     Lesson::Chute,
     Lesson::Seesaw,
     Lesson::Bell,
@@ -93,10 +97,8 @@ impl Lesson {
                 Text("again in mid-air to double jump"),
             ],
             Lesson::HeavySlam => vec![
-                Text("In mid-air, hold"),
+                Text("In mid-air, press"),
                 Key(Action::Down),
-                Text("and"),
-                Key(Action::Attack),
                 Text("to slam"),
             ],
             Lesson::Dash => vec![
@@ -137,6 +139,16 @@ impl Lesson {
                 Key(Action::Jump),
                 Text("Kick off a hanging chain in mid-air"),
             ],
+            Lesson::Heart => vec![Text(
+                "Its heart beats on the far side of the tower. Go round, or shoot round",
+            )],
+            Lesson::Turn => vec![
+                Text("Stand still and hold"),
+                Key(Action::TurnLeft),
+                Text("or"),
+                Key(Action::TurnRight),
+                Text("to turn the tower"),
+            ],
             Lesson::Window => vec![Key(Action::Dash), Text("Dash into the glowing glass")],
             Lesson::Pylons => vec![
                 Key(Action::Dash),
@@ -151,6 +163,7 @@ impl Lesson {
         match self {
             Lesson::Strike | Lesson::HeavySlam | Lesson::DoubleDash => 14.0,
             Lesson::Grates => 7.0,
+            Lesson::Turn => f32::INFINITY,
             l if SITES.contains(&l) => 14.0,
             _ => f32::INFINITY,
         }
@@ -177,6 +190,8 @@ impl Lesson {
                     && across(p.home.theta) < 6.0
                     && (-3.0..2.5).contains(&(p.home.y_max - body.y))
             }),
+            Lesson::Heart => w.warden.as_ref().is_some_and(|k| k.is_awake()),
+            Lesson::Turn => prop(8.0, |k| *k == PropKind::Keyway),
             Lesson::Bell => prop(4.5, |k| matches!(k, PropKind::Bell { .. })),
             Lesson::Chains => prop(7.0, |k| matches!(k, PropKind::Chain { .. })),
             Lesson::Window => {
@@ -224,7 +239,12 @@ impl Lesson {
             Lesson::Pylons => matches!(m, MoveEvent::PylonDash(_)),
             // The second of two charges has just gone.
             Lesson::DoubleDash => m == MoveEvent::Dash && w.player.dash_charges == 0,
-            Lesson::Grates | Lesson::Strike | Lesson::Chute | Lesson::Bell => false,
+            Lesson::Grates
+            | Lesson::Strike
+            | Lesson::Chute
+            | Lesson::Bell
+            | Lesson::Turn
+            | Lesson::Heart => false,
         }
     }
 }
@@ -262,6 +282,10 @@ impl Tutor {
                 let did = match e.kind {
                     EventKind::Move(m) => l.done_by(m, w),
                     EventKind::Swing(_) => *l == Lesson::Strike,
+                    // A nudge is not enough: the ledge has to have come round.
+                    EventKind::Grind => {
+                        *l == Lesson::Turn && w.player.torque < w.player.max_torque * 0.75
+                    }
                     EventKind::Struck(Struck::Bell) => *l == Lesson::Bell,
                     _ => false,
                 };
@@ -348,6 +372,10 @@ pub fn moves(tech: &TechSet) -> Vec<Move> {
         ),
         ("Wall jump", vec![Text("at a wall"), Key(Action::Jump)]),
         ("Use doors, shrines", vec![Key(Action::Interact)]),
+        (
+            "Turn the tower",
+            vec![Key(Action::TurnLeft), Key(Action::TurnRight)],
+        ),
     ];
     let mut add = |t: Tech, name, tokens| {
         if tech.has(t) {
@@ -357,11 +385,7 @@ pub fn moves(tech: &TechSet) -> Vec<Move> {
     let j = || Key(Action::Jump);
     let d = || Key(Action::Dash);
     add(Tech::DoubleJump, "Double jump", vec![j(), j()]);
-    add(
-        Tech::HeavySlam,
-        "Slam (in air)",
-        vec![Key(Action::Down), Key(Action::Attack)],
-    );
+    add(Tech::HeavySlam, "Slam (in air)", vec![Key(Action::Down)]);
     add(Tech::Dash, "Dash", vec![d()]);
     add(Tech::EightWayDash, "Dash any way", vec![Text("aim"), d()]);
     add(Tech::DoubleDash, "Double dash", vec![d(), d()]);

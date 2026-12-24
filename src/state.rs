@@ -20,7 +20,8 @@ impl GameState {
             (self, to),
             (MainMenu, Loading | Settings)
                 | (Loading, Playing | MainMenu)
-                | (Playing, Paused | Death | StratumClear)
+                // Straight to Loading only by riding out to a sister tower.
+                | (Playing, Paused | Death | StratumClear | Loading)
                 | (Paused, Playing | Settings | Loading | MainMenu)
                 | (Settings, MainMenu | Paused)
                 | (Death, Loading | MainMenu)
@@ -121,7 +122,6 @@ mod tests {
             (Loading, Death),
             (Playing, MainMenu),
             (Playing, Settings),
-            (Playing, Loading),
             (Death, Playing),
             (Death, Paused),
             (StratumClear, Playing),

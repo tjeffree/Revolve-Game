@@ -417,7 +417,7 @@ fn surface(in: VsOut, n: vec3<f32>) -> Surface {
             s.emissive = g.accent2.rgb * (0.16 * scan + 1.5 * grid);
         }
         case M_SLAG: {
-            let p = in.world.xz * 0.22;
+            let p = to_sky(in.world).xz * 0.22;
             let flow = fbm(vec3<f32>(p + vec2<f32>(time * 0.10, time * 0.06), time * 0.10), 4);
             let warp = fbm(vec3<f32>(p * 2.1 + flow * 2.6, time * 0.16), 4);
             let crust = smoothstep(0.40, 0.62, warp);

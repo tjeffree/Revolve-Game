@@ -4,7 +4,7 @@
 use crate::config::{FRAME_CAPS, RESOLUTIONS, Settings};
 use crate::engine::audio::Cue;
 use crate::engine::input::{Action, Bindings};
-use crate::engine::pad::{Layout, LayoutChoice, PadButton, PadSettings};
+use crate::engine::pad::{DpadUse, Layout, LayoutChoice, PadButton, PadSettings};
 use crate::engine::ui::{Align, FontId, Rect, UiBatch};
 use crate::ui::{
     AMBER, CYAN, DIM, GOLD, INK, IRON, MUTED, Menu, PALE_GOLD, PLATE_LOW, PLATE_TOP, TEXT, UiInput,
@@ -25,6 +25,10 @@ const TABS: [(Tab, &str); 3] = [
     (Tab::Audio, "Audio"),
     (Tab::Controls, "Controls"),
 ];
+
+/// Rows of the Controls tab below the list of bindings.
+const LAYOUT_ROW: usize = Action::REBINDABLE.len();
+const DPAD_ROW: usize = LAYOUT_ROW + 1;
 
 #[derive(Debug, Default)]
 pub struct SettingsScreen {
@@ -113,6 +117,7 @@ impl SettingsScreen {
                             other => other.resolve(self.detected).name().into(),
                         },
                     ),
+                    Row::Choice("D-Pad", s.controller.dpad.name().into()),
                     Row::Reset,
                 ])
                 .collect(),
@@ -144,10 +149,15 @@ impl SettingsScreen {
                 s.display.frame_cap = FRAME_CAPS[cycle(FRAME_CAPS.len(), at)];
             }
             (Tab::Display, 4) => s.display.shake = nudge(s.display.shake),
-            (Tab::Controls, 10) => {
+            (Tab::Controls, LAYOUT_ROW) => {
                 let all = LayoutChoice::ALL;
                 let at = all.iter().position(|l| *l == s.controller.layout);
                 s.controller.layout = all[cycle(all.len(), at.unwrap_or(0))];
+            }
+            (Tab::Controls, DPAD_ROW) => {
+                let all = DpadUse::ALL;
+                let at = all.iter().position(|d| *d == s.controller.dpad);
+                s.controller.dpad = all[cycle(all.len(), at.unwrap_or(0))];
             }
             (Tab::Audio, 0) => s.audio.master = nudge(s.audio.master),
             (Tab::Audio, 1) => s.audio.sfx = nudge(s.audio.sfx),
@@ -263,7 +273,11 @@ impl SettingsScreen {
         rule(ui, cx, 292.0, 440.0, 0.8);
 
         let dense = self.tab == Tab::Controls;
-        let (y0, pitch) = if dense { (334.0, 45.0) } else { (344.0, 84.0) };
+        let (y0, pitch) = if dense {
+            (334.0, (596.0 / rows.len() as f32).min(45.0))
+        } else {
+            (344.0, 84.0)
+        };
         if !input.mouse_held {
             self.dragging = None;
         }
@@ -604,7 +618,7 @@ mod tests {
     #[test]
     fn controller_layout_cycles_through_every_choice() {
         let mut r = Rig::new(2);
-        for _ in 0..10 {
+        for _ in 0..LAYOUT_ROW {
             r.frame(go(|i| i.down = true), None);
         }
         let mut seen = vec![r.s.controller.layout];
@@ -613,6 +627,9 @@ mod tests {
             seen.push(r.s.controller.layout);
         }
         assert_eq!(seen, LayoutChoice::ALL);
+        r.frame(go(|i| i.down = true), None);
+        r.frame(go(|i| i.right = true), None);
+        assert_eq!(r.s.controller.dpad, DpadUse::Turn);
     }
 
     #[test]

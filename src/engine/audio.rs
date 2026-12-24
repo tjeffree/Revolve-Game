@@ -48,12 +48,16 @@ pub enum Cue {
     Shatter,
     /// Heavy doors and drawbridges.
     Gears,
+    /// The whole tower turning on its axis.
+    Grind,
+    /// A Warden, waking or wounded.
+    Roar,
     UiMove,
     UiConfirm,
     UiBack,
 }
 
-pub const CUES: [Cue; 30] = [
+pub const CUES: [Cue; 32] = [
     Cue::Jump,
     Cue::DoubleJump,
     Cue::Land,
@@ -81,6 +85,8 @@ pub const CUES: [Cue; 30] = [
     Cue::Glass,
     Cue::Shatter,
     Cue::Gears,
+    Cue::Grind,
+    Cue::Roar,
     Cue::UiMove,
     Cue::UiConfirm,
     Cue::UiBack,
@@ -257,6 +263,17 @@ fn recipe(cue: Cue) -> Vec<Layer> {
             layer(Metal, 150.0, 120.0, 0.36, 0.34),
             later(layer(Metal, 170.0, 130.0, 0.28, 0.30), 0.14),
             layer(Noise, 700.0, 200.0, 0.24, 0.24),
+        ],
+        Cue::Grind => vec![
+            soft(layer(Noise, 190.0, 120.0, 0.55, 0.22), 0.05),
+            soft(layer(Sine, 46.0, 41.0, 0.55, 0.30), 0.04),
+            later(layer(Metal, 88.0, 84.0, 0.16, 0.20), 0.06),
+        ],
+        Cue::Roar => vec![
+            soft(layer(Saw, 58.0, 38.0, 0.55, 0.80), 0.10),
+            soft(layer(Saw, 87.0, 55.0, 0.30, 0.70), 0.14),
+            soft(layer(Noise, 420.0, 130.0, 0.50, 0.65), 0.08),
+            later(layer(Metal, 74.0, 70.0, 0.34, 0.90), 0.05),
         ],
         Cue::UiMove => vec![layer(Metal, 1500.0, 1500.0, 0.07, 0.035)],
         Cue::UiConfirm => vec![

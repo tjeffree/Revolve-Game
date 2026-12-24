@@ -18,6 +18,20 @@ use std::f32::consts::PI;
 #[cfg(test)]
 use std::f32::consts::TAU;
 
+impl TowerSilhouette {
+    /// What the crew of the chain ferry call it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::LeaningSpire => "the Leaning Spire",
+            Self::FoundryStack => "the Foundry Stacks",
+            Self::CrownNeedle => "the Crown Needle",
+            Self::RuinedColossus => "the Ruined Colossus",
+            Self::Cathedral => "the Far Cathedral",
+            Self::GearShaft => "the Gear Shaft",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub enum TowerSilhouette {
     /// Tilted at an impossible angle and pouring ash.
@@ -73,6 +87,8 @@ pub struct SkyDef {
     pub freighters: u32,
     /// Mechanical drakes circling the far towers.
     pub drakes: u32,
+    /// Every face is a dark one.
+    pub moonless: bool,
 }
 
 impl Default for SkyDef {
@@ -83,6 +99,7 @@ impl Default for SkyDef {
             weather: vec![(0.0, Weather::Ash)],
             freighters: 1,
             drakes: 0,
+            moonless: false,
         }
     }
 }
@@ -99,6 +116,9 @@ impl SkyDef {
 
     /// 0 on the face turned away from the moon, 1 full in its light.
     pub fn moonlight(&self, theta: f32) -> f32 {
+        if self.moonless {
+            return 0.0;
+        }
         smoothstep(-0.75, 0.75, delta_theta(self.moon, theta).cos())
     }
 }
@@ -150,6 +170,11 @@ pub fn draw(stage: &Stage, time: f32, out: &mut FrameData) {
     // Everything out there sinks at a fraction of the rate we climb.
     let base = cam_y * SINK;
     for (i, t) in towers.iter().enumerate() {
+        // They stand still while our own tower turns.
+        let t = &HorizonTower {
+            theta_anchor: t.theta_anchor - out.turn,
+            ..*t
+        };
         // Only what the camera can see: it looks inward, across the axis.
         let away = delta_theta(out.cam_theta + PI, t.theta_anchor).abs();
         if away > 1.25 {
@@ -368,10 +393,12 @@ fn catenary(stage: &Stage, t: &HorizonTower, out: &mut FrameData, far_y: f32) {
 fn traffic(stage: &Stage, base: f32, time: f32, out: &mut FrameData) {
     let sky = &stage.def.sky;
     let haze = (stage.palette.fog * 1.1).to_array();
+    let turn = out.turn;
     for i in 0..sky.freighters {
         let k = i as f32;
         let speed = 0.011 + 0.004 * k;
-        let theta = k * 2.4 + 0.8 + time * speed * if i % 2 == 0 { 1.0 } else { -1.0 };
+        let way = if i % 2 == 0 { 1.0 } else { -1.0 };
+        let theta = k * 2.4 + 0.8 - turn + time * speed * way;
         let y = base + 18.0 + 17.0 * k + (time * 0.13 + k).sin() * 1.5;
         let pos = to_world(theta, y, 92.0 + 22.0 * k);
         let frame = Mat4::from_cols(
@@ -420,7 +447,7 @@ fn traffic(stage: &Stage, base: f32, time: f32, out: &mut FrameData) {
         let t = &towers[i as usize % towers.len()];
         let k = i as f32;
         let a = time * (0.22 + 0.03 * k) + k * 2.1;
-        let hub = to_world(t.theta_anchor, base + 22.0 + 9.0 * k, distance(t));
+        let hub = to_world(t.theta_anchor - turn, base + 22.0 + 9.0 * k, distance(t));
         let ring = 15.0 + 3.0 * k;
         let at = hub + Vec3::new(a.sin(), (a * 1.7).sin() * 0.12, a.cos()) * ring;
         let heading = Quat::from_rotation_y(a);

@@ -13,6 +13,7 @@ use crate::game::platforms::{Anchor, Course, PlatformKind, Sweep};
 use crate::game::player::{Intent, MoveEvent, Player, RUN_SPEED, Tech, TechSet};
 use crate::game::props::{Prop, PropKind};
 use crate::game::stage::Stage;
+use crate::game::warden::{Mood as WardenMood, Warden, WardenMove};
 use crate::game::world::World;
 use crate::math::cylindrical::{TowerProfile, delta_theta};
 use crate::math::rng::Rng;
@@ -33,6 +34,8 @@ enum Mode {
     Grapple,
     /// Make use of the prop at this index on the way.
     Via(usize),
+    /// Turn the tower until the next ledge is in reach.
+    Turn,
 }
 
 /// Parameters of one closed-loop hop.
@@ -275,6 +278,19 @@ impl Pilot {
             }
         }
 
+        if let Some(g) = p.ground
+            && plan.mode == Mode::Turn
+            && !self.used
+        {
+            let here = &course.platforms[g as usize].aabb;
+            let c = delta_theta(here.theta, t.theta) * r;
+            let close = half + here.half_theta * r + 0.8 + plan.launch * 0.7;
+            if c.abs() > close && p.torque > 0.5 {
+                out.turn = -c.signum();
+                return out;
+            }
+            self.used = true;
+        }
         if let Some(g) = p.ground {
             let here = &course.platforms[g as usize];
             let floor = here.terrace;
@@ -452,6 +468,16 @@ fn modes_from(player: &Player, course: &Course, r: f32, tech: &TechSet) -> Vec<M
         delta_theta(player.body.theta, t).abs() * r < 16.0 && (y - player.body.y).abs() < 14.0
     };
     let mut modes = vec![Mode::Leap];
+    let on_ledge = player
+        .ground
+        .is_some_and(|g| !course.platforms[g as usize].terrace);
+    let sign = course
+        .props
+        .iter()
+        .any(|q| q.kind == PropKind::Keyway && near(q.theta, q.y));
+    if on_ledge && sign && player.torque > 14.0 {
+        modes.push(Mode::Turn);
+    }
     let walls = course
         .platforms
         .iter()
@@ -537,6 +563,7 @@ fn simulate(
         for e in &events {
             c.react(*e, &p.body, play_radius(profile, p.body.y));
         }
+        p.haul(&mut c, profile, SIM_DT);
         if let Some(g) = p.ground {
             c.press(g, p.body.theta, p.impact);
             // Overshooting onto a later step of the route is a bonus.
@@ -631,6 +658,57 @@ pub fn verify(stage: &Stage, tech: &TechSet, progress: &dyn Fn(f32)) -> Result<(
     Ok(())
 }
 
+/// Fight a Warden the way it asks to be fought: get round to its heart, and
+/// jump whatever comes round the ring.
+fn duel(w: &World, k: &Warden) -> Intent {
+    let r = play_radius(&w.stage.profile, k.y);
+    let p = &w.player;
+    let mut i = Intent {
+        jump_held: p.body.vy > 0.0,
+        ..Default::default()
+    };
+    let heart = w.arc_to(k.heart());
+    if heart.abs() > 1.3 {
+        i.x = heart.signum();
+    } else {
+        i.x = heart.signum() * 0.32;
+        i.attack_pressed = w.fight.swing.is_none_or(|s| s.progress() > 0.7);
+    }
+    // Get out from under anything that is about to land.
+    let falling = k.drops.iter().map(|d| w.arc_to(d.theta));
+    let fist = matches!(k.mood, WardenMood::Tell(WardenMove::Slam)).then(|| w.arc_to(k.mark));
+    let over = falling.chain(fist).find(|x| x.abs() < 2.4);
+    if let Some(x) = over {
+        i.x = if x.abs() < 0.3 {
+            heart.signum()
+        } else {
+            -x.signum()
+        };
+        i.attack_pressed = false;
+    }
+    // Everything else runs along the floor.
+    let bolts = w.shots.iter().filter(|s| {
+        let coming = w.arc_to(s.theta) * s.vx < 0.0;
+        let ours = s.friendly && s.swept < 4.5;
+        coming && !ours && (s.y - p.body.y - 0.9).abs() < 1.4
+    });
+    let soonest = bolts
+        .map(|s| w.arc_to(s.theta).abs() / (s.vx.abs() + p.body.vx.abs()).max(1.0))
+        .chain(k.next_jump(p.body.theta, r))
+        .fold(f32::MAX, f32::min);
+    if p.ground.is_some() && soonest < 0.17 {
+        (i.jump_pressed, i.jump_held) = (true, true);
+    }
+    if let Some((dx, dy, _)) = w.threat()
+        && dx.abs() < 2.4
+        && dy.abs() < 1.8
+    {
+        i.attack_pressed = true;
+    }
+    i.shoot_held = w.fight.ammo >= w.loadout.max_ammo() - 0.05 && heart.abs() > 6.0;
+    i
+}
+
 /// Plays a live stage: replans every time it lands.
 pub struct Autopilot {
     /// Planning works on a clone of the live course, so it sees the future of
@@ -658,6 +736,11 @@ impl Autopilot {
 
     /// Decide this step's input for a live world.
     pub fn play(&mut self, w: &World) -> Intent {
+        if let Some(k) = w.warden.as_ref().filter(|k| k.stands())
+            && w.player.body.y > w.stage.height - 0.1
+        {
+            return duel(w, k);
+        }
         let on_top = w.player.ground.is_some() && w.player.body.y > w.stage.height - 0.1;
         if on_top {
             return Intent {
@@ -748,8 +831,8 @@ mod tests {
     use super::*;
     use crate::game::pieces::PieceKind;
     use crate::game::platforms::Platform;
-    use crate::game::stage::trial;
     use crate::game::stage::{STAGE_COUNT, expand, gap_between, stage_def, tech_through};
+    use crate::game::stage::{StageDef, tower_def, trial};
     use crate::math::cylindrical::CylAabb;
 
     fn hop(rise: f32, gap: f32, tech: &TechSet) -> bool {
@@ -805,10 +888,14 @@ mod tests {
     }
 
     fn check(index: usize, seeds: std::ops::Range<u64>) {
-        let (def, tech) = (stage_def(index), tech_through(index));
+        check_def(index, &stage_def(index), seeds);
+    }
+
+    fn check_def(index: usize, def: &StageDef, seeds: std::ops::Range<u64>) {
+        let tech = tech_through(index);
         let mut failed = Vec::new();
         for seed in seeds.clone() {
-            let mut stage = expand(index, &def, seed);
+            let mut stage = expand(index, def, seed);
             if let Err(step) = stage.prove(&tech, &|_| {}) {
                 failed.push((seed, step));
                 println!("seed {seed} step {step}: {}", describe(&stage, step));
@@ -831,6 +918,23 @@ mod tests {
             #[test]
             fn $name() { check($i, 0..24); }
         )*};
+    }
+
+    macro_rules! towers {
+        ($($name:ident: $i:expr;)*) => {$(
+            #[test]
+            fn $name() { check_def($i, &tower_def($i), 0..12); }
+        )*};
+    }
+
+    // Their strange rules bind the bot as well.
+    towers! {
+        tower_1_is_climbable: 0;
+        tower_2_is_climbable: 1;
+        tower_3_is_climbable: 2;
+        tower_4_is_climbable: 3;
+        tower_5_is_climbable: 4;
+        tower_6_is_climbable: 5;
     }
 
     // One test per stratum so they run in parallel.
@@ -878,6 +982,7 @@ mod tests {
         piece_cracked: Cracked 0;
         piece_crypt: Crypt 0;
         piece_vista: Vista 0;
+        piece_turnkey: Turnkey 0;
         piece_seesaw: Seesaw 1;
         piece_hatch: Hatch 1;
         piece_buckets: Buckets 1;

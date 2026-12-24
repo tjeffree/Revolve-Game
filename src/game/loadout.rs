@@ -3,7 +3,7 @@
 
 use crate::engine::pixel::Rgb8;
 use crate::game::hero::BladeLook;
-use crate::game::player::{Tech, TechSet};
+use crate::game::player::{TORQUE, Tech, TechSet};
 use crate::math::rng::Rng;
 use serde::{Deserialize, Serialize};
 
@@ -35,6 +35,13 @@ pub enum Relic {
     ThornedPauldrons,
     ExecutionersGear,
     Stormglass,
+    BellringersCuff,
+    GlaziersEye,
+    ConductorLinks,
+    WreckersSeal,
+    MillstoneKey,
+    CometCore,
+    BoilerHeart,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -62,6 +69,8 @@ pub struct GunStats {
     pub pierce: bool,
     /// Instant chaining lightning instead of a projectile.
     pub arc: bool,
+    /// Flies right round the tower, and back to whoever fired it.
+    pub orbits: bool,
     /// Ammo cells per shot.
     pub cost: f32,
     pub cooldown: f32,
@@ -134,6 +143,7 @@ impl Gun {
             pellets: 1,
             pierce: false,
             arc: false,
+            orbits: true,
             cost: 1.0,
             cooldown: 0.24,
             color: [120, 230, 255],
@@ -154,6 +164,7 @@ impl Gun {
                 damage: 1.1,
                 speed: 23.0,
                 life: 0.30,
+                orbits: false,
                 pellets: 6,
                 cooldown: 0.38,
                 color: [170, 255, 90],
@@ -162,6 +173,7 @@ impl Gun {
             Gun::ArcThrower => GunStats {
                 damage: 1.8,
                 arc: true,
+                orbits: false,
                 cooldown: 0.32,
                 color: [110, 170, 255],
                 ..base
@@ -201,6 +213,15 @@ impl Loadout {
         }
     }
 
+    /// Metres the tower can be turned on one wind.
+    pub fn torque(&self) -> f32 {
+        if self.has(Relic::MillstoneKey) {
+            TORQUE * 1.6
+        } else {
+            TORQUE
+        }
+    }
+
     pub fn bonus_hull(&self) -> i32 {
         if self.has(Relic::ReinforcedHull) {
             2
@@ -221,7 +242,7 @@ impl Loadout {
         }
     }
 
-    fn owns(&self, o: Offer) -> bool {
+    pub fn owns(&self, o: Offer) -> bool {
         match o {
             Offer::Blade(b) => self.blade == b,
             Offer::Gun(g) => self.gun == g,
@@ -239,7 +260,7 @@ pub enum Offer {
 }
 
 impl Offer {
-    pub const POOL: [Offer; 14] = [
+    pub const POOL: [Offer; 21] = [
         Offer::Blade(Blade::HalberdSaw),
         Offer::Blade(Blade::PneumaticRapier),
         Offer::Blade(Blade::ThermalGreatsword),
@@ -254,13 +275,24 @@ impl Offer {
         Offer::Relic(Relic::ThornedPauldrons),
         Offer::Relic(Relic::ExecutionersGear),
         Offer::Relic(Relic::Stormglass),
+        Offer::Relic(Relic::BellringersCuff),
+        Offer::Relic(Relic::GlaziersEye),
+        Offer::Relic(Relic::ConductorLinks),
+        Offer::Relic(Relic::WreckersSeal),
+        Offer::Relic(Relic::MillstoneKey),
+        Offer::Relic(Relic::CometCore),
+        Offer::Relic(Relic::BoilerHeart),
     ];
 
-    /// Relics that modify a technique are only offered once it is known.
+    /// Relics that modify a technique, or a kind of architecture, are only
+    /// offered once the climb has reached it.
     fn usable(self, tech: &TechSet) -> bool {
         match self {
             Offer::Relic(Relic::VampiricOil | Relic::AetherCapacitor) => tech.has(Tech::Dash),
             Offer::Relic(Relic::HeavyBallast) => tech.has(Tech::HeavySlam),
+            Offer::Relic(Relic::WreckersSeal | Relic::BoilerHeart) => tech.has(Tech::DoubleJump),
+            Offer::Relic(Relic::BellringersCuff | Relic::ConductorLinks) => tech.has(Tech::Dash),
+            Offer::Relic(Relic::GlaziersEye) => tech.has(Tech::EightWayDash),
             _ => true,
         }
     }
@@ -288,6 +320,13 @@ impl Offer {
                 Relic::ThornedPauldrons => "Thorned Pauldrons",
                 Relic::ExecutionersGear => "Executioner's Gear",
                 Relic::Stormglass => "Stormglass",
+                Relic::BellringersCuff => "Bellringer's Cuff",
+                Relic::GlaziersEye => "Glazier's Eye",
+                Relic::ConductorLinks => "Conductor Links",
+                Relic::WreckersSeal => "Wrecker's Seal",
+                Relic::MillstoneKey => "Millstone Key",
+                Relic::CometCore => "Comet Core",
+                Relic::BoilerHeart => "Boiler Heart",
             },
         }
     }
@@ -325,28 +364,50 @@ impl Offer {
                 Relic::ThornedPauldrons => "Whatever strikes you in melee is struck back.",
                 Relic::ExecutionersGear => "Half again as much damage to wounded automatons.",
                 Relic::Stormglass => "Every third strike that lands calls down an arc.",
+                Relic::BellringersCuff => "A bell's golden ring wounds all it passes through.",
+                Relic::GlaziersEye => "You leave stained glass in a burst of cutting shards.",
+                Relic::ConductorLinks => {
+                    "Kicking off a chain sends lightning to the nearest three."
+                }
+                Relic::WreckersSeal => "Falling masonry crushes those nearby and fills your cells.",
+                Relic::MillstoneKey => {
+                    "Turn the tower half as far again, and grind guards as it goes."
+                }
+                Relic::CometCore => "Shots strike twice as hard past the far side, and never you.",
+                Relic::BoilerHeart => "When the tower throws you, you land like a slam.",
             },
         }
     }
 
-    /// Three distinct, useful offers.
-    pub fn roll(rng: &mut Rng, loadout: &Loadout, tech: &TechSet) -> Vec<Offer> {
-        let mut pool: Vec<Offer> = Self::POOL
-            .into_iter()
-            .filter(|o| o.usable(tech) && !loadout.owns(*o))
-            .collect();
-        let mut out = Vec::with_capacity(3);
-        while out.len() < 3 && !pool.is_empty() {
-            let pick = pool.swap_remove(rng.below(pool.len()));
+    /// Everything of use at this point in the climb, in a random order.
+    pub fn deal(rng: &mut Rng, tech: &TechSet) -> Vec<Offer> {
+        let mut pool: Vec<Offer> = Self::POOL.into_iter().filter(|o| o.usable(tech)).collect();
+        let mut line = Vec::with_capacity(pool.len());
+        while !pool.is_empty() {
+            line.push(pool.swap_remove(rng.below(pool.len())));
+        }
+        line
+    }
+
+    /// The first three in `line` that the hunter does not already carry.
+    pub fn pick(line: &[Offer], loadout: &Loadout) -> Vec<Offer> {
+        let mut out: Vec<Offer> = Vec::with_capacity(3);
+        for o in line {
             // At most one weapon of each kind, so there is always a choice of
             // direction rather than three swords.
-            let kind = std::mem::discriminant(&pick);
-            if !matches!(pick, Offer::Relic(_)) {
-                pool.retain(|o| std::mem::discriminant(o) != kind);
+            let kind = std::mem::discriminant(o);
+            let twin = !matches!(o, Offer::Relic(_))
+                && out.iter().any(|x| std::mem::discriminant(x) == kind);
+            if out.len() < 3 && !twin && !loadout.owns(*o) {
+                out.push(*o);
             }
-            out.push(pick);
         }
         out
+    }
+
+    /// Three distinct, useful offers.
+    pub fn roll(rng: &mut Rng, loadout: &Loadout, tech: &TechSet) -> Vec<Offer> {
+        Self::pick(&Self::deal(rng, tech), loadout)
     }
 }
 
@@ -374,17 +435,32 @@ mod tests {
     }
 
     #[test]
+    fn taking_something_changes_only_that_card() {
+        let tech = tech_through(5);
+        for seed in 0..200 {
+            let line = Offer::deal(&mut Rng::new(seed), &tech);
+            let mut l = Loadout::default();
+            let before = Offer::pick(&line, &l);
+            l.take(before[1]);
+            let after = Offer::pick(&line, &l);
+            assert_eq!(after.len(), 3);
+            assert!(!after.contains(&before[1]));
+            assert!(after.contains(&before[0]) && after.contains(&before[2]));
+        }
+    }
+
+    #[test]
     fn offers_run_dry_gracefully() {
         let mut l = Loadout::default();
         for o in Offer::POOL {
             l.take(o);
         }
-        assert_eq!(l.relics.len(), 8);
+        assert_eq!(l.relics.len(), 15);
         let tech = tech_through(5);
         // Only the two weapon slots still have alternatives.
         assert!(Offer::roll(&mut Rng::new(1), &l, &tech).len() <= 2);
         l.take(Offer::Relic(Relic::Stormglass));
-        assert_eq!(l.relics.len(), 8, "no duplicate relics");
+        assert_eq!(l.relics.len(), 15, "no duplicate relics");
     }
 
     #[test]

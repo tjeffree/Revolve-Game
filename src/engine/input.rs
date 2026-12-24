@@ -3,7 +3,7 @@
 //! Presses are latched until a simulation step consumes them, so a tap that
 //! falls between two 120 Hz steps (or during a slow frame) is never lost.
 
-use crate::engine::pad::{Layout, PadButton, PadSettings};
+use crate::engine::pad::{DpadUse, Layout, PadButton, PadSettings};
 use gilrs::{Axis, Button, EventType, Gilrs};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -22,17 +22,19 @@ pub enum Action {
     Shoot,
     Grapple,
     Interact,
+    TurnLeft,
+    TurnRight,
     // Menu-only actions; fixed bindings.
     Confirm,
     Back,
     Pause,
 }
 
-pub const ACTION_COUNT: usize = 13;
+pub const ACTION_COUNT: usize = 15;
 
 impl Action {
     /// Actions the player may rebind, in menu order.
-    pub const REBINDABLE: [Action; 10] = [
+    pub const REBINDABLE: [Action; 12] = [
         Action::Left,
         Action::Right,
         Action::Up,
@@ -43,6 +45,8 @@ impl Action {
         Action::Shoot,
         Action::Grapple,
         Action::Interact,
+        Action::TurnLeft,
+        Action::TurnRight,
     ];
 
     pub fn label(self) -> &'static str {
@@ -57,6 +61,8 @@ impl Action {
             Action::Shoot => "Fire Relic",
             Action::Grapple => "Grapple",
             Action::Interact => "Interact",
+            Action::TurnLeft => "Turn Tower Left",
+            Action::TurnRight => "Turn Tower Right",
             Action::Confirm => "Confirm",
             Action::Back => "Back",
             Action::Pause => "Pause",
@@ -95,6 +101,8 @@ impl Default for Bindings {
             (Action::Shoot, KeyCode::KeyK),
             (Action::Grapple, KeyCode::KeyL),
             (Action::Interact, KeyCode::KeyE),
+            (Action::TurnLeft, KeyCode::KeyQ),
+            (Action::TurnRight, KeyCode::KeyR),
         ]))
     }
 }
@@ -125,7 +133,10 @@ impl Bindings {
     /// Fill in anything missing (e.g. from an older settings file).
     pub fn complete(&mut self) {
         for (a, k) in Self::default().0 {
-            self.0.entry(a).or_insert(k);
+            // A key the player has already given to something else stays put.
+            if !self.0.contains_key(&a) && !self.0.values().any(|x| *x == k) {
+                self.0.insert(a, k);
+            }
         }
     }
 }
@@ -166,6 +177,10 @@ pub struct Input {
     /// D-pad: left, right, down, up.
     dpad: [bool; 4],
     pad_stick: (f32, f32),
+    /// Right stick, which always turns the tower.
+    pad_turn: f32,
+    /// The left stick has been used, so the D-pad is free for turning.
+    has_stick: bool,
     /// Last button pressed this frame, for rebinding.
     pub last_pad: Option<PadButton>,
     /// Name of a controller that has just connected.
@@ -203,6 +218,8 @@ impl Input {
             pad_buttons: Vec::new(),
             dpad: [false; 4],
             pad_stick: (0.0, 0.0),
+            pad_turn: 0.0,
+            has_stick: false,
             last_pad: None,
             connected: None,
             lost: false,
@@ -251,7 +268,42 @@ impl Input {
         let direction = matches!(a, Action::Up | Action::Down | Action::Left | Action::Right);
         match self.device {
             Device::Pad if direction => format!("{a:?}"),
+            Device::Pad if matches!(a, Action::TurnLeft | Action::TurnRight) => {
+                let with = if self.dpad_turns() {
+                    "D-Pad"
+                } else {
+                    "Right Stick"
+                };
+                let way = if a == Action::TurnLeft {
+                    "Left"
+                } else {
+                    "Right"
+                };
+                format!("{with} {way}")
+            }
             _ => self.label(a),
+        }
+    }
+
+    /// Whether left and right on the D-pad turn the tower rather than walk.
+    /// Left to itself, that begins once the stick has been used for walking.
+    pub fn dpad_turns(&self) -> bool {
+        match self.pad.dpad {
+            DpadUse::Auto => self.has_stick,
+            DpadUse::Turn => true,
+            DpadUse::Walk => false,
+        }
+    }
+
+    /// Which way the tower is being turned: positive is to the right.
+    pub fn turn_axis(&self) -> f32 {
+        let d = self.held(Action::TurnRight) as i32 - self.held(Action::TurnLeft) as i32;
+        if d != 0 {
+            d as f32
+        } else if self.pad_turn.abs() > STICK_ON {
+            self.pad_turn.signum() * ((self.pad_turn.abs() - 0.25) / 0.6).min(1.0)
+        } else {
+            0.0
         }
     }
 
@@ -373,10 +425,15 @@ impl Input {
                     match axis {
                         Axis::LeftStickX => self.pad_stick.0 = v,
                         Axis::LeftStickY => self.pad_stick.1 = v,
+                        Axis::RightStickX => {
+                            self.pad_turn = v;
+                            continue;
+                        }
                         _ => continue,
                     }
                     if v.abs() > STICK_ON {
                         self.device = Device::Pad;
+                        self.has_stick = true;
                     }
                     // Stick flicks navigate menus like D-pad presses.
                     let now = self.pad_stick;
@@ -436,9 +493,12 @@ impl Input {
             _ => false,
         };
         let layout = self.layout();
+        let turning = self.dpad_turns();
         let pad = match a {
-            Action::Left => self.dpad[0],
-            Action::Right => self.dpad[1],
+            Action::Left => self.dpad[0] && !turning,
+            Action::Right => self.dpad[1] && !turning,
+            Action::TurnLeft => self.dpad[0] && turning,
+            Action::TurnRight => self.dpad[1] && turning,
             Action::Down => self.dpad[2],
             Action::Up => self.dpad[3],
             _ => self
@@ -521,6 +581,41 @@ mod tests {
         assert_eq!(i.axis().0, -1.0);
         i.key(KeyCode::ArrowRight, ElementState::Pressed, false);
         assert_eq!(i.axis().0, 0.0);
+    }
+
+    #[test]
+    fn the_dpad_walks_until_the_stick_does_then_turns_the_tower() {
+        let mut i = input();
+        i.pad_direction(1, true);
+        assert_eq!((i.axis().0, i.turn_axis()), (1.0, 0.0));
+        i.has_stick = true;
+        assert_eq!((i.axis().0, i.turn_axis()), (0.0, 1.0));
+        assert_eq!(i.cap(Action::TurnLeft), "D-Pad Left");
+        // Menus still move with it, whatever it does in play.
+        i.pad_direction(1, false);
+        i.clear_presses();
+        i.pad_direction(1, true);
+        assert!(i.take(Action::Right));
+        i.pad.dpad = DpadUse::Walk;
+        assert_eq!((i.axis().0, i.turn_axis()), (1.0, 0.0));
+        assert_eq!(i.cap(Action::TurnLeft), "Right Stick Left");
+        i.pad_direction(1, false);
+        i.pad_turn = -1.0;
+        assert_eq!(i.turn_axis(), -1.0);
+        i.key(KeyCode::KeyR, ElementState::Pressed, false);
+        assert_eq!(i.turn_axis(), 1.0, "keys win over an idle thumb");
+    }
+
+    #[test]
+    fn new_actions_never_steal_a_key_already_in_use() {
+        let mut b = Bindings::default();
+        b.0.remove(&Action::TurnLeft);
+        b.0.remove(&Action::TurnRight);
+        b.0.insert(Action::Dash, KeyCode::KeyQ);
+        b.complete();
+        assert_eq!(b.0[&Action::Dash], KeyCode::KeyQ);
+        assert_eq!(b.key_name(Action::TurnLeft), "-", "left for the player");
+        assert_eq!(b.0[&Action::TurnRight], KeyCode::KeyR);
     }
 
     #[test]

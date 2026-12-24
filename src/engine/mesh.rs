@@ -55,11 +55,15 @@ pub struct MeshBuilder {
     pub verts: Vec<Vertex>,
     pub indices: Vec<u32>,
     space: Space,
+    /// Every box so far, so that the next can keep its faces clear of them.
+    pub placed: Vec<CylBox>,
+    /// Boxes in other meshes nearby, to be kept clear of as well.
+    pub around: Vec<CylBox>,
 }
 
 /// A curved box hugging the tower: the building block for platforms,
 /// buttresses, cornices, pipes and window frames.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CylBox {
     /// Arc from `theta0`, running `span` radians in +theta.
     pub theta0: f32,
@@ -75,7 +79,14 @@ pub struct CylBox {
     pub top: Mat,
 }
 
+/// Longest flat piece of a curved face, in metres.
+const CHORD: f32 = 0.8;
+
 impl CylBox {
+    fn is_ring(&self) -> bool {
+        self.span >= TAU - 1e-4
+    }
+
     pub fn new(theta0: f32, span: f32, y0: f32, y1: f32, inner: f32, outer: f32) -> Self {
         Self {
             theta0,
@@ -125,6 +136,8 @@ impl MeshBuilder {
             verts: Vec::new(),
             indices: Vec::new(),
             space: Space::Cyl,
+            placed: Vec::new(),
+            around: Vec::new(),
         }
     }
 
@@ -236,9 +249,65 @@ impl MeshBuilder {
 
     /// `radius` maps altitude to the surface the box sits on.
     pub fn cyl_box_at(&mut self, b: &CylBox, radius: impl Fn(f32) -> f32) {
-        let full = b.span >= TAU - 1e-4;
+        let b = self.settle(b, radius((b.y0 + b.y1) * 0.5) + b.outer);
+        self.placed.push(b);
+        self.raw_box(&b, radius);
+    }
+
+    /// Two faces in one plane flicker as the view moves, because rounding
+    /// decides which of them is in front. Grow `b` by a hair wherever it would
+    /// share a plane with something already here; the newcomer always wins.
+    fn settle(&self, b: &CylBox, r: f32) -> CylBox {
+        const CLEAR: f32 = 0.006;
+        // Curved fronts are made of flat chords, which sag by this much more.
+        let front = 0.004 + CHORD * CHORD / (8.0 * r);
+        let near = |a: f32, b: f32, gap: f32| (a - b).abs() < gap * 0.9;
+        let mut b = *b;
+        // Growing can bring a face level with another, so look again.
+        for _ in 0..12 {
+            let before = b;
+            for a in self.around.iter().chain(&self.placed) {
+                let tall = a.y1.min(b.y1) - a.y0.max(b.y0);
+                let deep = a.outer.min(b.outer) - a.inner.max(b.inner);
+                if tall < -CLEAR || deep < -CLEAR {
+                    continue;
+                }
+                let apart = (b.theta0 + b.span * 0.5) - (a.theta0 + a.span * 0.5);
+                let a0 = a.theta0 + (apart / TAU).round() * TAU;
+                let (a1, b1) = (a0 + a.span, b.theta0 + b.span);
+                let arc = (a1.min(b1) - a0.max(b.theta0)) * r;
+                // Patches narrower than this are too small to see.
+                let (tall, deep, arc) = (tall > 0.01, deep > 0.01, arc > 0.01);
+                if arc && deep && near(a.y1, b.y1, CLEAR) {
+                    b.y1 = a.y1 + CLEAR;
+                }
+                if arc && deep && near(a.y0, b.y0, CLEAR) {
+                    b.y0 = a.y0 - CLEAR;
+                }
+                if arc && tall && near(a.outer, b.outer, front) {
+                    b.outer = a.outer + front;
+                }
+                if tall && deep && !a.is_ring() && !b.is_ring() {
+                    if near(a0 * r, b.theta0 * r, CLEAR) {
+                        b.span += b.theta0 - (a0 - CLEAR / r);
+                        b.theta0 = a0 - CLEAR / r;
+                    }
+                    if near(a1 * r, (b.theta0 + b.span) * r, CLEAR) {
+                        b.span = a1 + CLEAR / r - b.theta0;
+                    }
+                }
+            }
+            if b == before {
+                break;
+            }
+        }
+        b
+    }
+
+    fn raw_box(&mut self, b: &CylBox, radius: impl Fn(f32) -> f32) {
+        let full = b.is_ring();
         let r_mid = radius((b.y0 + b.y1) * 0.5) + b.outer;
-        let segs = ((b.span * r_mid) / 0.8).ceil().clamp(1.0, 400.0) as u32;
+        let segs = ((b.span * r_mid) / CHORD).ceil().clamp(1.0, 400.0) as u32;
         let rows = ((b.y1 - b.y0) / 1.5).ceil().max(1.0) as u32;
         let bev = b
             .bevel
@@ -375,7 +444,8 @@ impl MeshBuilder {
             .bevel(0.04)
             .mats(mat, mat)
             .color(rgb, 0.0);
-        self.cyl_box_at(&bar, radius);
+        // Not where it will end up, so it has nothing to settle against yet.
+        self.raw_box(&bar, radius);
         self.shear(from, a.0, span, b.1 - a.1, radius);
     }
 

@@ -51,6 +51,8 @@ pub enum PieceKind {
     Plume,
     /// One broad ledge and a lot of sky: room to breathe.
     Vista,
+    /// A ledge far out of reach, until the tower is turned to bring it round.
+    Turnkey,
 }
 
 /// Optional extras hung around an ordinary ledge.
@@ -128,6 +130,7 @@ impl PieceKind {
             Self::Astrolabe => 3.6,
             Self::Plume => 6.8,
             Self::Vista => 2.6,
+            Self::Turnkey => 2.8,
         }
     }
 
@@ -151,6 +154,7 @@ impl PieceKind {
                 | Self::Crane
                 | Self::Astrolabe
                 | Self::Plume
+                | Self::Turnkey
         )
     }
 
@@ -405,6 +409,13 @@ impl PieceKind {
                 s.b.prop(Prop::new(kind, at, c.y - 0.6));
                 let to = s.along(at, half + rng.range(1.0, 1.8) + 2.0);
                 s.land(to, c.y + rng.range(5.4, 6.2), 4.0)
+            }
+            Self::Turnkey => {
+                let w = 4.6;
+                let sign = s.along(c.theta, c.half * 0.3);
+                s.b.prop(Prop::new(PropKind::Keyway, sign, c.y + 3.3));
+                let theta = s.along(c.theta, c.half + rng.range(13.0, 17.0) + w * 0.5);
+                s.land(theta, c.y + rise.min(2.4), w)
             }
             Self::Vista => {
                 let w = 7.4;

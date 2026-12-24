@@ -1,0 +1,49 @@
+#![enable(implicit_some, unwrap_variant_newtypes)]
+// SISTER TOWER - nothing here holds still. Reached from stratum IV.
+(
+    name: "The Escapement",
+    numeral: "*",
+    altitude: (0.0, 240.0),
+    unlocks: [],
+    lore: [
+        "Somewhere inside is the hour it was built to strike. It has not been reached.",
+    ],
+    palette: (
+        stone_a: (0.092, 0.118, 0.120), stone_b: (0.052, 0.072, 0.080),
+        block_columns: 34.0, wetness: 0.50,
+        metal: (0.090, 0.130, 0.128), rust: 0.40,
+        accent: (0.20, 0.78, 1.00), accent2: (1.00, 0.58, 0.16),
+        fog: (0.014, 0.036, 0.046), fog_density: 0.034,
+        abyss: (0.10, 0.62, 1.00),
+        sky_top: (0.004, 0.012, 0.022), sky_low: (0.018, 0.050, 0.062), stars: 0.60, storm: 0.60,
+        key: (0.74, 0.94, 1.00), key_strength: 2.0,
+        ambient_up: (0.070, 0.120, 0.145), ambient_down: (0.030, 0.060, 0.085),
+    ),
+    decor: (ribs: 16, rib_metal: true, cornice_every: 10.0, window: Glass, window_density: 0.50, pipes: 9, brass: true),
+    masonry: (
+        faces: 3.0, skins: (CastIron, Copper), blend: 0.9,
+        tiers: [(-40.0, Truss), (26.0, Bulge), (44.0, Truss)], breaches: [(4.0, 12.0, 2.0, 5.0)], ruin: 0.3,
+    ),
+    sky: (moon: 3.0, clouds: [(-10.0, 0.7), (40.0, 0.4)], weather: [(0.0, Aether)], freighters: 2, drakes: 0),
+    horizon: [
+        (theta_anchor: 0.4, distance_factor: 1.00, silhouette: RuinedColossus, emissive_color: (0.3, 0.80, 1.0), linked_chains: true),
+        (theta_anchor: 1.5, distance_factor: 0.60, silhouette: RuinedColossus, emissive_color: (1.0, 0.58, 0.16)),
+        (theta_anchor: 2.5, distance_factor: 0.85, silhouette: FoundryStack, emissive_color: (0.3, 0.80, 1.0), linked_chains: true),
+        (theta_anchor: 3.5, distance_factor: 0.50, silhouette: Cathedral, emissive_color: (0.3, 0.80, 1.0)),
+        (theta_anchor: 4.4, distance_factor: 0.95, silhouette: RuinedColossus, emissive_color: (1.0, 0.58, 0.16)),
+        (theta_anchor: 5.4, distance_factor: 0.65, silhouette: LeaningSpire, emissive_color: (0.5, 0.70, 0.90)),
+    ],
+    profile: [(0.0, 15.0), (28.0, 11.0), (56.0, 16.0)],
+    rising: (delay: 9.0, speed: 0.80, max_lag: 22.0),
+    sections: [
+        (top: 54.0, shrine: 4.6, content: Procedural(
+            seed: 904,
+            gap: (2.4, 5.0), rise: (2.6, 4.0), width: (3.2, 4.6),
+            styles: [(Static, 0.8), (Gear, 3.0), (Slide, 1.4), (Lift, 1.2)],
+            pieces: [(Wheel, 3.0), (Drum, 3.0), (Buckets, 1.8), (Crane, 1.2)],
+            extras: [(Bell, 0.30)],
+            turn: 0.2, tempo: (2.6, 3.6),
+            enemies: [(Gargoyle, 1.0), (Turret, 1.0)], enemy_every: 11.0,
+        )),
+    ],
+)

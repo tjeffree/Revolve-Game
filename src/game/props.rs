@@ -41,6 +41,8 @@ pub enum PropKind {
     Pin { hp: u8 },
     /// Repairs one plate of hull.
     Ember,
+    /// A great keyhole in the wall: the gap ahead wants the tower turned.
+    Keyway,
 }
 
 #[derive(Debug, Clone)]
@@ -126,6 +128,7 @@ impl Prop {
             PropKind::Facade { half, h } => (half, 0.0, h),
             PropKind::Pin { .. } => (0.45, 0.45, 0.45),
             PropKind::Ember => (0.45, 0.45, 0.45),
+            PropKind::Keyway => (1.0, 1.0, 1.0),
         };
         CylAabb::new(self.theta, w / r, self.y - lo, self.y + hi)
     }

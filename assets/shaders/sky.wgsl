@@ -18,7 +18,8 @@ fn vs_sky(@builtin(vertex_index) i: u32) -> SkyOut {
 @fragment
 fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     let far = g.inv_view_proj * vec4<f32>(in.ndc, 1.0, 1.0);
-    let dir = normalize(far.xyz / far.w - g.cam_pos.xyz);
+    let ray = normalize(far.xyz / far.w - g.cam_pos.xyz);
+    let dir = to_sky(ray);
     let t = g.cam_pos.w;
     let h = dir.y;
 
@@ -53,6 +54,6 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     // Sheet lightning inside the clouds.
     let bolt = g.amb_up.w * smoothstep(0.35, 0.75, fbm(cp * 1.4 + 4.0, 3));
     col += vec3<f32>(0.45, 0.6, 1.0) * bolt * 0.8;
-    let decks = cloud_decks(g.cam_pos.xyz, dir, 400.0);
+    let decks = cloud_decks(g.cam_pos.xyz, ray, 400.0);
     return vec4<f32>(col * (1.0 - decks.a) + decks.rgb, 1.0);
 }

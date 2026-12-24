@@ -211,7 +211,7 @@ pub fn build_tower(site: &Site, geo: &mut StageGeometry, lights: &mut Vec<PointL
     let last = ((height + ABOVE) / CHUNK).ceil() as i32;
     for c in first..last {
         let (y0, y1) = (c as f32 * CHUNK, (c + 1) as f32 * CHUNK);
-        let mut m = MeshBuilder::cylindrical();
+        let mut m = geo.start();
         m.shaped_wall(
             profile,
             (y0, y1),
@@ -264,7 +264,7 @@ pub fn build_tower(site: &Site, geo: &mut StageGeometry, lights: &mut Vec<PointL
         if mood > 1.0 {
             machinery(&mut m, profile, masonry, decor, &mut rng, y0);
         }
-        geo.chunks.push((m, y0, y1));
+        geo.add(m, y0, y1);
     }
 
     // Cornices: rings banding the tower at regular heights and wherever its
@@ -280,7 +280,7 @@ pub fn build_tower(site: &Site, geo: &mut StageGeometry, lights: &mut Vec<PointL
         courses.push(*from - 0.3);
     }
     for y in courses {
-        let mut m = MeshBuilder::cylindrical();
+        let mut m = geo.start();
         m.cyl_box(
             &CylBox::new(0.0, TAU, y, y + 0.55, ROOT, 0.50)
                 .bevel(0.14)
@@ -305,7 +305,7 @@ pub fn build_tower(site: &Site, geo: &mut StageGeometry, lights: &mut Vec<PointL
                 profile,
             );
         }
-        geo.chunks.push((m, y - 0.7, y + 0.6));
+        geo.add(m, y - 0.7, y + 0.6);
     }
 
     breach_works(site, geo, lights);
@@ -327,12 +327,13 @@ fn girders(
         let t = i as f32 * bay;
         for (lo, hi) in [(y0, mid), (mid, y1)] {
             for rise in [hi - lo, lo - hi] {
-                let base = if rise > 0.0 { lo } else { hi };
+                // One passes in front of the other where they cross.
+                let (base, front) = if rise > 0.0 { (lo, -0.30) } else { (hi, -0.27) };
                 m.strut(
                     (t, base),
                     (t + bay, base + rise),
                     0.26,
-                    (-0.62, -0.30),
+                    (-0.62, front),
                     Mat::Iron,
                     [1.15; 3],
                     |y| profile.radius_at(y),
@@ -408,7 +409,7 @@ fn breach_works(site: &Site, geo: &mut StageGeometry, lights: &mut Vec<PointLigh
     for (y0, y1, t0, t1) in &site.masonry.breaches {
         let b = CylAabb::from_arc(*t0, *t1, *y0, *y1);
         let r = site.profile.radius_at((y0 + y1) * 0.5);
-        let mut m = MeshBuilder::cylindrical();
+        let mut m = geo.start();
         let n = (b.half_theta * 2.0 * r / 2.6).round().max(2.0) as u32;
         for i in 0..=n {
             let t = b.theta - b.half_theta + b.half_theta * 2.0 * i as f32 / n as f32;
@@ -426,7 +427,7 @@ fn breach_works(site: &Site, geo: &mut StageGeometry, lights: &mut Vec<PointLigh
             m.cyl_box(&beam, site.profile);
             y += 3.1;
         }
-        geo.chunks.push((m, y0 - 1.0, y1 + 1.0));
+        geo.add(m, y0 - 1.0, y1 + 1.0);
         // The core: a dark shaft with bright veins, off centre from every
         // viewpoint but one.
         let mid = (y0 + y1) * 0.5;

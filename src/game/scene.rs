@@ -6,22 +6,24 @@ use crate::engine::frame::{Actor, FrameData, Palette, PostParams, RibbonKind, Sp
 use crate::engine::particles::{Particle, Particles};
 use crate::engine::pixel::Canvas;
 use crate::game::enemies::{Mood, TURRET_BEAM};
+use crate::game::ghost::Moment;
 use crate::game::hero::{self, HERO_GLOW, HeroPose};
 use crate::game::horizon::{self, Weather};
 use crate::game::physics::PLAY_OFFSET;
 use crate::game::player::{MoveEvent, Player, RUN_SPEED};
 use crate::game::props::Struck;
-use crate::game::stage::EnemyKind;
-use crate::game::stage::Stage;
+use crate::game::stage::{EnemyKind, Mooring, Stage};
 use crate::game::stage_view::{StageView, world_at};
-use crate::game::world::{Event, EventKind, World};
+use crate::game::warden::Deed;
+use crate::game::warden_view;
+use crate::game::world::{Event, EventKind, STRIKE_TIME, Strike, World};
 use crate::game::{foes, stage_view::frame_at};
 #[cfg(test)]
 use crate::math::cylindrical::delta_theta;
-use crate::math::cylindrical::{CylPos, lerp_theta, radial, tangent};
+use crate::math::cylindrical::{CylPos, lerp_theta, radial, tangent, wrap_theta};
 use crate::math::rng::Rng;
 use crate::math::{damp, lerp};
-use glam::{Vec3, Vec4};
+use glam::{Quat, Vec3, Vec4};
 use std::sync::Arc;
 
 const GHOST_LIFE: f32 = 0.26;
@@ -98,6 +100,12 @@ pub struct Scene {
     lightning: f32,
     next_bolt: f32,
     ember_debt: f32,
+    /// How far the tower had been turned when last drawn.
+    turn: f32,
+    /// Where the ghost being raced is now.
+    pub rival: Option<Moment>,
+    /// 0..1: how far out along the chain ferry the hunter is.
+    pub ferry: f32,
 }
 
 /// Smoothly interpolated player position for this frame.
@@ -108,8 +116,11 @@ fn player_pose(p: &Player, alpha: f32) -> CylPos {
 
 impl Scene {
     pub fn new(view: StageView, stage: &Stage, theta: f32, y: f32) -> Self {
+        let mut camera = OrbitCamera::new(theta, y, stage.profile.radius_at(y));
+        // Whichever way things slide has to look like down.
+        camera.roll = -(stage.course.lean * 0.0085).clamp(-0.2, 0.2);
         Self {
-            camera: OrbitCamera::new(theta, y, stage.profile.radius_at(y)),
+            camera,
             particles: Particles::default(),
             view,
             cape: Cape { pts: Vec::new() },
@@ -123,6 +134,9 @@ impl Scene {
             lightning: 0.0,
             next_bolt: 4.0,
             ember_debt: 0.0,
+            turn: stage.course.turn,
+            rival: None,
+            ferry: 0.0,
         }
     }
 
@@ -139,10 +153,25 @@ impl Scene {
 
         let p = &w.player;
         let CylPos { theta, y, .. } = player_pose(p, alpha);
+        // The view stays with the player while the tower goes by.
+        let by = w.stage.course.turn - self.turn;
+        if by != 0.0 {
+            self.turn = w.stage.course.turn;
+            self.camera.theta = wrap_theta(self.camera.theta - by);
+            let spin = Quat::from_rotation_y(-by);
+            for (p, prev) in &mut self.cape.pts {
+                (*p, *prev) = (spin * *p, spin * *prev);
+            }
+        }
+        // Step back for a Warden; there is a lot of it.
+        let duel =
+            w.warden.as_ref().is_some_and(|k| k.is_awake()) && (y - w.stage.height).abs() < 7.0;
+        let zoom = if duel { 24.0 } else { 18.5 };
+        self.camera.zoom = damp(self.camera.zoom, zoom, 1.8, dt);
         self.camera.follow(
             &CameraTarget {
                 theta,
-                y,
+                y: y + if duel { 1.4 } else { 0.0 },
                 vx: p.body.vx,
                 vy: p.body.vy,
                 grounded: p.ground.is_some(),
@@ -429,6 +458,65 @@ impl Scene {
                     fx.dust(at(feet), side * 1.2, 8, grey);
                 }
             },
+            EventKind::Warden(d) => {
+                let hot = stage.palette.accent;
+                match d {
+                    Deed::Wake => {
+                        fx.flash(at(2.0), 3.5, hot * 1.6, 0.6);
+                        self.camera.add_shake(0.6);
+                    }
+                    Deed::Tell(_) | Deed::Bolt(_) => {
+                        fx.ring(at(1.5), 1.6, -2.6, hot * 1.6, 0.4);
+                    }
+                    Deed::Impact(_) => {
+                        fx.dust(at(0.1), side * 5.0, 26, grey);
+                        fx.sparks(at(0.2), Vec3::Y * 0.8, 24, 10.0, hot);
+                        fx.ring(at(0.2), 0.5, 13.0, hot * 1.5, 0.3);
+                        self.camera.add_shake(0.34);
+                    }
+                    Deed::BeamOn => {
+                        fx.flash(at(1.0), 2.4, hot * 2.4, 0.25);
+                        self.camera.add_shake(0.25);
+                    }
+                    Deed::Summon(_) => fx.dust(at(1.0), side * 2.0, 14, grey),
+                    Deed::Roar => {
+                        fx.ring(at(3.0), 0.8, 18.0, hot * 2.0, 0.5);
+                        fx.sparks(at(3.0), Vec3::Y * 0.3, 50, 13.0, hot);
+                        self.aberration = 0.2;
+                        self.camera.add_shake(0.7);
+                    }
+                    Deed::Fallen => {
+                        for k in 0..9 {
+                            let p = at(0.5 + k as f32 * 0.5) + side * ((k % 3) as f32 - 1.0) * 1.6;
+                            fx.sparks(p, Vec3::Y * 0.4, 26, 14.0, hot);
+                            fx.dust(p, side * 3.0, 10, grey);
+                        }
+                        fx.ring(at(2.0), 0.8, 24.0, hot * 2.4, 0.8);
+                        fx.flash(at(2.0), 6.0, hot * 2.6, 0.6);
+                        self.aberration = 0.3;
+                        self.camera.add_shake(0.9);
+                    }
+                }
+            }
+            EventKind::Lightning => {
+                self.lightning = 1.0;
+                fx.sparks(at(0.2), Vec3::Y, 40, 13.0, Vec3::new(0.7, 0.85, 1.0));
+                fx.ring(at(0.2), 0.4, 11.0, Vec3::new(1.4, 1.7, 2.2), 0.26);
+                self.camera.add_shake(0.35);
+            }
+            EventKind::Incoming => {
+                fx.ring(at(0.0), 0.9, -1.6, Vec3::new(1.8, 1.0, 0.3), 0.4);
+            }
+            EventKind::Grind => {
+                // Grit shaken out of the seam behind the ledge.
+                let way = side * w.player.turning.signum();
+                for k in [-1.0, 0.2, 1.1] {
+                    let at = world_at(&stage.profile, e.theta, e.y + feet + 0.1, 0.4) + side * k;
+                    fx.dust(at, way * 2.4, 3, grey);
+                    fx.sparks(at, way * 0.7, 2, 4.0, stage.palette.accent);
+                }
+                self.camera.add_shake(0.06);
+            }
             EventKind::Awake => {
                 fx.dust(at(0.0), side * 2.0, 20, grey);
                 fx.sparks(at(0.0), Vec3::Y * 0.4, 14, 7.0, stage.palette.accent);
@@ -571,7 +659,10 @@ impl Scene {
     /// the moon, and on the far side dark but for the tower's own fires.
     fn face_light(&self, stage: &Stage) -> Palette {
         let mut p = stage.palette;
-        let m = stage.def.sky.moonlight(self.camera.theta);
+        let m = stage
+            .def
+            .sky
+            .moonlight(self.camera.theta + stage.course.turn);
         // Dark enough to feel, never so dark that a ledge is lost.
         p.key_strength *= lerp(0.58, 1.30, m);
         p.ambient_up *= lerp(1.05, 1.15, m);
@@ -589,6 +680,7 @@ impl Scene {
             cam_y: c.y,
             cam_axis_dist: c.axis_distance(),
             tower_radius: c.radius,
+            turn: stage.course.turn,
             palette: self.face_light(stage),
             abyss_y,
             post: PostParams {
@@ -616,6 +708,13 @@ impl Scene {
         horizon::draw(stage, self.time, &mut f);
         self.view.draw(stage, w.rising_y, alpha, self.time, &mut f);
 
+        if let Some(k) = &w.warden {
+            let mut lights = Vec::new();
+            warden_view::draw(stage, k, self.time, &mut f, &mut lights);
+            for (pos, radius, color) in lights {
+                f.light(pos, radius, color);
+            }
+        }
         self.draw_shrines(w, &mut f);
         self.draw_enemies(w, alpha, &mut f);
         self.draw_shots(w, alpha, &mut f);
@@ -631,12 +730,20 @@ impl Scene {
             && (self.time * 22.0).fract() < 0.4;
         let dead = w.hull <= 0;
         let deep = p.recess();
+        // Swinging out over the drop, toward us and up.
+        let out = self.ferry * self.ferry;
+        let (theta, y) = (theta - out * 0.10, y + out * 3.0);
         if !dead {
             if !blink {
                 f.actors.push(Actor {
                     canvas: self.hero.clone(),
                     // Walks in behind the wall, but is never lost from view.
-                    pos: world_at(&stage.profile, theta, y, PLAY_OFFSET - deep * CRYPT_DEPTH),
+                    pos: world_at(
+                        &stage.profile,
+                        theta,
+                        y,
+                        PLAY_OFFSET - deep * CRYPT_DEPTH + out * 13.0,
+                    ),
                     pixel: hero::PIXEL,
                     flash: if p.stun > 0.0 { 0.75 } else { -deep },
                     lift: PASS_LIFT + deep * (CRYPT_DEPTH + 2.0),
@@ -662,6 +769,17 @@ impl Scene {
                 ghost: Some((HERO_GLOW * 0.9).extend(k * k)),
             });
         }
+        if let Some(m) = &self.rival {
+            self.draw_rival(stage, m, &mut f);
+        }
+        if let Some(m) = &stage.mooring
+            && (m.y - self.camera.y).abs() < 14.0
+        {
+            self.draw_mooring(stage, m, w.ferried, &mut f);
+        }
+        for s in &w.strikes {
+            self.draw_strike(stage, s, &mut f);
+        }
         if let Some(s) = p.swing {
             let a = stage.course.anchors[s.anchor];
             let end = world_at(&stage.profile, a.theta, a.y, PLAY_OFFSET);
@@ -686,6 +804,160 @@ impl Scene {
         }
         self.particles.draw(&mut f);
         f
+    }
+
+    /// A pale copy of the hunter, keeping to an earlier climb.
+    fn draw_rival(&self, stage: &Stage, m: &Moment, f: &mut FrameData) {
+        if (m.y - self.camera.y).abs() > 13.0 {
+            return;
+        }
+        let pose = HeroPose {
+            run_phase: self.time * 2.7,
+            speed: if m.running && !m.airborne { 1.0 } else { 0.0 },
+            airborne: m.airborne,
+            vy: 0.0,
+            sliding: false,
+            dashing: false,
+            swinging: false,
+            slamming: false,
+            hurt: false,
+            squash: 0.0,
+            time: self.time,
+            blade: crate::game::loadout::Blade::default().stats().look,
+            attack: None,
+            recoil: 0.0,
+            sway: (0.0, 0.0),
+        };
+        let ((cw, ch), (ox, oy)) = (hero::CANVAS, hero::ORIGIN);
+        let mut canvas = Canvas::new(cw, ch, ox, oy);
+        canvas.clear(m.facing < 0.0);
+        let root = hero::cape_root(&pose);
+        let cape: Vec<_> = (0..CAPE_NODES)
+            .map(|i| (root.0 - i as f32 * 0.9, root.1 - i as f32 * 3.0))
+            .collect();
+        hero::draw(&mut canvas, &pose, &cape);
+        let pos = world_at(&stage.profile, m.theta, m.y, PLAY_OFFSET);
+        f.actors.push(Actor {
+            canvas: Arc::new(canvas),
+            pos,
+            pixel: hero::PIXEL,
+            flash: 0.0,
+            lift: PASS_LIFT,
+            ghost: Some(Vec4::new(0.75, 0.95, 1.0, 0.55)),
+        });
+        f.light(pos + Vec3::Y, 3.5, Vec3::new(0.35, 0.5, 0.6));
+    }
+
+    /// The post a chain ferry is tied to, and the chain going out from it.
+    fn draw_mooring(&self, stage: &Stage, m: &Mooring, gone: bool, f: &mut FrameData) {
+        use crate::engine::frame::LocalInstance;
+        use crate::engine::mesh::{Mat, Prim};
+        use glam::Mat4;
+        let at = |t: f32, y: f32, off: f32| world_at(&stage.profile, t, y, off);
+        let base = frame_at(m.theta, at(m.theta, m.y, 0.6));
+        let mut add = |prim, p: Vec3, size: Vec3, turn: Quat, mat, rgb: [f32; 3], e: f32| {
+            let m = base * Mat4::from_scale_rotation_translation(size, turn, p);
+            f.part(prim, LocalInstance::new(m, mat, rgb, e));
+        };
+        let v = Vec3::new;
+        let id = Quat::IDENTITY;
+        let iron = [0.24, 0.24, 0.28];
+        add(
+            Prim::Box,
+            v(0.0, 0.15, 0.0),
+            v(1.7, 0.3, 1.1),
+            id,
+            Mat::Iron,
+            iron,
+            0.0,
+        );
+        for x in [-0.55, 0.55] {
+            add(
+                Prim::Taper,
+                v(x, 1.7, 0.0),
+                v(0.34, 3.2, 0.42),
+                id,
+                Mat::Iron,
+                iron,
+                0.0,
+            );
+        }
+        add(
+            Prim::Box,
+            v(0.0, 3.3, 0.5),
+            v(1.6, 0.26, 1.8),
+            id,
+            Mat::Brass,
+            [1.3; 3],
+            0.0,
+        );
+        let spin = Quat::from_rotation_z(self.time * 0.8 + self.ferry * 30.0);
+        add(
+            Prim::Gear,
+            v(0.0, 3.3, 1.35),
+            v(1.2, 1.2, 0.2),
+            spin,
+            Mat::Brass,
+            [1.5; 3],
+            0.0,
+        );
+        let glow = stage.palette.accent2;
+        let live = if gone { 0.12 } else { 1.0 };
+        add(
+            Prim::Sphere,
+            v(0.0, 2.7, 0.7),
+            Vec3::splat(0.34),
+            id,
+            Mat::Emissive,
+            glow.to_array(),
+            4.5 * live,
+        );
+        // Out over our heads, and away.
+        let iron = Vec3::new(0.16, 0.14, 0.11).extend(1.0);
+        let link = |k: i32| {
+            let t = k as f32 / 10.0;
+            at(m.theta - t * 0.10, m.y + 3.3 + t * t * 5.0, 1.9 + t * 15.0)
+        };
+        for k in 0..10 {
+            f.beam(RibbonKind::Chain, link(k), link(k + 1), 0.10, iron);
+        }
+        let lamp = at(m.theta, m.y + 2.7, 1.6);
+        f.light(lamp, 8.0, glow * 4.0 * live);
+        f.sprites.push(Sprite::new(
+            SpriteKind::Glow,
+            lamp,
+            1.5,
+            (glow * 0.4 * live).extend(0.0),
+        ));
+    }
+
+    /// Lightning: a tightening thread of light, then the bolt.
+    fn draw_strike(&self, stage: &Stage, s: &Strike, f: &mut FrameData) {
+        let at = |y: f32| world_at(&stage.profile, s.theta, y, PLAY_OFFSET + 0.2);
+        let c = Vec3::new(0.65, 0.82, 1.0);
+        let k = (s.t / STRIKE_TIME).min(1.0);
+        if s.t < STRIKE_TIME {
+            let pulse = 0.6 + 0.4 * (self.time * (10.0 + 30.0 * k)).sin();
+            let width = lerp(1.3, 0.3, k);
+            let warn = (c * (0.10 + 0.5 * k * pulse)).extend(1.0);
+            f.beam(RibbonKind::Haze, at(s.y - 1.0), at(s.y + 12.0), width, warn);
+            f.sprites.push(Sprite::new(
+                SpriteKind::Ring,
+                at(s.y + 0.1),
+                lerp(1.6, 0.5, k),
+                (c * 1.4 * pulse).extend(0.0),
+            ));
+            return;
+        }
+        let mut rng = Rng::new((self.time * 40.0) as u64);
+        let mut from = at(s.y);
+        for i in 1..=9 {
+            let jag = tangent(s.theta) * rng.range(-0.7, 0.7);
+            let to = at(s.y + i as f32 * 1.6) + jag;
+            f.beam(RibbonKind::Beam, from, to, 0.26, (c * 4.0).extend(1.0));
+            from = to;
+        }
+        f.light(at(s.y + 1.0), 14.0, c * 26.0);
     }
 
     fn draw_enemies(&self, w: &World, alpha: f32, f: &mut FrameData) {
@@ -802,8 +1074,19 @@ impl Scene {
             );
             let pos = world_at(profile, theta, y, PLAY_OFFSET + 0.1);
             let c = Vec3::new(s.color[0] as f32, s.color[1] as f32, s.color[2] as f32) / 255.0;
-            let c = c * c;
+            let mut c = c * c * (1.0 + 0.5 * s.volley as f32);
             let v = tangent(theta) * s.vx + Vec3::Y * s.vy;
+            if s.is_returning() {
+                // Turns to amber on its way home: friend or foe, it is coming.
+                let near = ((s.swept - std::f32::consts::PI) / 2.0).clamp(0.0, 1.0);
+                c = c.lerp(Vec3::new(1.0, 0.55, 0.12) * 1.5, near);
+                f.sprites.push(Sprite::new(
+                    SpriteKind::Ring,
+                    pos,
+                    0.34 + 0.08 * (self.time * 26.0).sin(),
+                    (c * 1.6 * near).extend(0.0),
+                ));
+            }
             if s.friendly {
                 let tail = Sprite::new(SpriteKind::Spark, pos, 0.13, (c * 4.5).extend(0.0));
                 f.sprites.push(tail.stretched(v * 0.018));

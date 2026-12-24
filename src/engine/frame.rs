@@ -209,6 +209,8 @@ pub struct FrameData {
     pub cam_y: f32,
     pub cam_axis_dist: f32,
     pub tower_radius: f32,
+    /// How far the tower has been turned against the sky, in radians.
+    pub turn: f32,
     pub palette: Palette,
     pub abyss_y: f32,
     /// World position and visibility of the player's contact shadow.
@@ -232,6 +234,7 @@ impl Default for FrameData {
             cam_y: 0.0,
             cam_axis_dist: 30.0,
             tower_radius: 12.0,
+            turn: 0.0,
             palette: Palette::default(),
             abyss_y: -1000.0,
             player: Vec4::ZERO,

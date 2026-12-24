@@ -1,0 +1,49 @@
+#![enable(implicit_some, unwrap_variant_newtypes)]
+// SISTER TOWER - the slag is already on its way up. Reached from stratum II.
+(
+    name: "The Unquenched",
+    numeral: "*",
+    altitude: (0.0, 220.0),
+    unlocks: [],
+    lore: [
+        "They could not put it out, so they built upward and called it a chimney.",
+    ],
+    palette: (
+        stone_a: (0.110, 0.092, 0.082), stone_b: (0.060, 0.054, 0.056),
+        block_columns: 36.0, wetness: 0.35,
+        metal: (0.120, 0.108, 0.100), rust: 0.95,
+        accent: (1.00, 0.46, 0.10), accent2: (0.95, 0.72, 0.30),
+        fog: (0.040, 0.024, 0.020), fog_density: 0.046,
+        abyss: (1.00, 0.34, 0.05),
+        sky_top: (0.012, 0.008, 0.010), sky_low: (0.062, 0.030, 0.022), stars: 0.10, storm: 0.45,
+        key: (1.00, 0.78, 0.60), key_strength: 1.7,
+        ambient_up: (0.105, 0.085, 0.090), ambient_down: (0.110, 0.045, 0.022),
+    ),
+    decor: (ribs: 14, rib_metal: true, cornice_every: 7.5, window: Grate, window_density: 0.55, pipes: 13, brass: false),
+    masonry: (
+        faces: 2.0, skins: (Slag, CastIron), blend: 0.85,
+        tiers: [(-40.0, Bulge), (30.0, Truss)], breaches: [], ruin: 0.6,
+    ),
+    sky: (moon: 5.0, clouds: [(34.0, 0.7)], weather: [(0.0, Embers)], freighters: 1, drakes: 0),
+    horizon: [
+        (theta_anchor: 0.2, distance_factor: 0.95, silhouette: RuinedColossus, emissive_color: (1.0, 0.46, 0.10), linked_chains: true),
+        (theta_anchor: 1.2, distance_factor: 0.60, silhouette: RuinedColossus, emissive_color: (1.0, 0.40, 0.08)),
+        (theta_anchor: 2.2, distance_factor: 0.80, silhouette: GearShaft, emissive_color: (0.95, 0.60, 0.20), linked_chains: true),
+        (theta_anchor: 3.3, distance_factor: 0.50, silhouette: RuinedColossus, emissive_color: (0.9, 0.35, 0.10)),
+        (theta_anchor: 4.2, distance_factor: 0.90, silhouette: RuinedColossus, emissive_color: (1.0, 0.50, 0.14), linked_chains: true),
+        (theta_anchor: 5.3, distance_factor: 0.55, silhouette: LeaningSpire, emissive_color: (0.9, 0.40, 0.12)),
+    ],
+    profile: [(0.0, 13.0), (26.0, 10.0), (52.0, 14.0)],
+    // The whole of its strangeness is haste.
+    rising: (delay: 4.0, speed: 1.55, max_lag: 13.0),
+    sections: [
+        (top: 52.0, shrine: 4.6, content: Procedural(
+            seed: 902,
+            gap: (1.2, 3.6), rise: (2.4, 3.6), width: (3.6, 5.4),
+            styles: [(Static, 2.0), (Lift, 1.0), (Belt, 1.0)],
+            pieces: [(Hatch, 3.0), (Seesaw, 1.6), (Plume, 2.0), (Buttress, 1.4), (Chute, 0.6)],
+            turn: 0.2, tempo: (3.0, 4.0),
+            enemies: [(Turret, 1.0)], enemy_every: 12.0,
+        )),
+    ],
+)

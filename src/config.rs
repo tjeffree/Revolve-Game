@@ -7,6 +7,7 @@
 
 use crate::engine::input::Bindings;
 use crate::engine::pad::PadSettings;
+use crate::game::ghost::Ghost;
 use crate::game::loadout::Loadout;
 use crate::game::stage::STAGE_COUNT;
 use crate::ui::lessons::Lesson;
@@ -106,11 +107,17 @@ impl Settings {
 pub struct RunSave {
     pub stratum: usize,
     pub seed: u64,
-    /// Carried gear and hull as they were at the foot of the stratum.
+    /// Carried gear and hull as they were at the foot of the stratum, or on
+    /// reaching its Warden.
     #[serde(default)]
     pub loadout: Loadout,
     #[serde(default)]
     pub hull: Option<i32>,
+    /// The climb is done and only the Warden is left; and how long it took.
+    #[serde(default)]
+    pub at_warden: bool,
+    #[serde(default)]
+    pub clock: f32,
 }
 
 impl RunSave {
@@ -120,8 +127,19 @@ impl RunSave {
             seed,
             loadout: Loadout::default(),
             hull: None,
+            at_warden: false,
+            clock: 0.0,
         }
     }
+}
+
+/// How the player has done on the latest daily tower they tried.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DailyScore {
+    pub day: u32,
+    pub best: Option<f32>,
+    pub tries: u32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -130,6 +148,9 @@ pub struct Progress {
     /// Highest stratum index the player may start from.
     pub unlocked: usize,
     pub best_times: Vec<Option<f32>>,
+    /// Layout each best time was set on, if a ghost of it was kept.
+    pub best_seeds: Vec<Option<u64>>,
+    pub daily: DailyScore,
     pub run: Option<RunSave>,
     pub ascended: bool,
     /// Moves the player has shown they know; never prompted for again.
@@ -140,6 +161,7 @@ impl Progress {
     fn sanitise(&mut self) {
         self.unlocked = self.unlocked.min(STAGE_COUNT - 1);
         self.best_times.resize(STAGE_COUNT, None);
+        self.best_seeds.resize(STAGE_COUNT, None);
         if self.run.as_ref().is_some_and(|r| r.stratum >= STAGE_COUNT) {
             self.run = None;
         }
@@ -234,6 +256,16 @@ impl Store {
 
     pub fn save_progress(&self, p: &Progress) {
         self.save("progress.ron", p);
+    }
+
+    /// `name` is a stratum number, or `daily`.
+    pub fn load_ghost(&self, name: &str) -> Option<Ghost> {
+        let g: Ghost = self.load(&format!("ghost-{name}.ron"));
+        g.is_whole().then_some(g)
+    }
+
+    pub fn save_ghost(&self, name: &str, g: &Ghost) {
+        self.save(&format!("ghost-{name}.ron"), g);
     }
 }
 
@@ -356,7 +388,10 @@ mod tests {
         .unwrap();
         let p = Store::at(&dir.0).load_progress();
         assert_eq!((p.unlocked, p.best_times[0]), (2, Some(75.9)));
-        assert_eq!(p.run.map(|r| (r.stratum, r.hull)), Some((2, Some(3))));
+        assert!(p.best_seeds.iter().all(|s| s.is_none()) && p.daily.day == 0);
+        let run = p.run.expect("the climb survives");
+        assert_eq!((run.stratum, run.hull), (2, Some(3)));
+        assert!(!run.at_warden && run.clock == 0.0);
         assert!(p.learned.is_empty());
     }
 

@@ -22,8 +22,9 @@ env_logger = "0.11.13"
 ab_glyph = "0.2.33"
 # Controller input
 gilrs = "0.11.2"
-# Audio device output (all sound is synthesised in src/engine/audio.rs)
+# Audio device output, and a decoder for the recordings in assets/sound
 cpal = "0.18.2"
+symphonia = { version = "0.6.1", default-features = false, features = ["ogg", "vorbis"] }
 # Screenshot capture for the headless verification mode
 png = "0.18"
 

@@ -5,9 +5,10 @@
 - Everything in the 23 December handoff is finished and in `src/`.
 - `revolve_architectural_dynamic_level_design_spec.md` has been built. What differs from it, or is missing, is listed below.
 - Six more features were then added at the user's request (see "Making it its own game").
-- 288 tests: 283 pass, 5 are optional diagnostics that only run on request. Clippy is clean. `target/release/revolve.exe` is current.
-- The user's save (`%APPDATA%\Revolve`) loads, and holds their climb at the foot of stratum III. It gained `learned: [Dash]` at 08:57 on 24 December. Only hand play on a real save writes that, so the user probably tried that morning's first build, which had the platform work but not the level spec.
-- **Neither the level spec nor the six features have been played by hand, as far as is known.** Their difficulty has only been judged by the bot.
+- The user then played all six strata in 21 minutes without dying, was watched through `--playtest`, and asked for everything that came out of it (see "After the first watched playtest").
+- 321 tests: 314 pass, 7 are optional diagnostics that only run on request. Clippy is clean. `target/release/revolve.exe` is current.
+- The user's save (`%APPDATA%\Revolve`) loads. They have climbed the tower once, so the Second Ascent is open to them.
+- **Difficulty has been retuned since that playtest, and nobody has played the new version by hand.** Ask how the Wardens and the last two strata feel.
 
 ## What the user asked for, and what was done
 
@@ -23,14 +24,53 @@ From their first play session:
 
 The user chose these from a list of ideas, and suggested the D-pad for turning. Everything is described for players in `README.md`; this is what matters for working on it.
 
+- **Turning controls:** the right stick on a controller, Q and R on a keyboard. The D-pad turned the tower at first; on 24 December the user asked for it to be movement only.
 - **Turning the tower:** the simulation stays in the tower's own frame. The player's foothold (`Platform::turned`), the camera, the sky, drones and shots move the other way; `Course::turn` is the total. Every ledge is now a dynamic mesh so that it can be held. The bot can turn too, but only does so where a `Keyway` marks a gap.
 - **Orbiting shots:** `Shot::swept`. Past 80% of a lap a shot of the player's can hurt them.
-- **Wardens:** `warden.rs` holds the fight, `warden:` in each stage file the tuning. The bot wins in 16 to 26 seconds with perfect reactions, so expect two or three times that by hand. Reaching one saves a checkpoint, and the climb clock stops there.
+- **Wardens:** `warden.rs` holds the fight, `warden:` in each stage file the tuning. Reaching one saves a checkpoint, and the climb clock stops there.
 - **Relics:** seven new ones, each offered only once its architecture has appeared.
 - **Ghosts and the daily:** `ghost.rs`. A best time keeps its seed and a ghost file beside the save. Times set before 24 December have no ghost until they are beaten. The daily depends only on the date and the game version; there is no online leaderboard.
 - **Sister towers:** `assets/towers/`. The climb is parked in memory during a visit, so quitting mid-visit loses the visit and anything since the last save.
 
 Two old bugs came to light on the way and are fixed: respawning on the very lip of a ledge, and a buffered jump firing in mid-air after a respawn. Together they could throw a player off the same ledge again and again.
+
+### Watching somebody play
+
+The user asked to be watched while playing. `--playtest DIR` (`diary.rs`) logs what hurt them (`World::blame`), falls, deaths, first sightings, long stalls, slow frames and which moves they use, with a small picture at each. It records only the game's own frames. `wip/Playtest.bat` starts it with their real save, into `wip/playtest`, which git ignores.
+
+### After the first watched playtest
+
+The recording is in `wip/playtest/run-01`. The user liked the right stick for turning. What it showed, and what was done:
+
+- **Wardens fell in 12 to 29 seconds.** More health, and losing 15% of it in one opening now shuts the heart: `Mood::Recoil`, a fast turn and a local steam `vent`. Blows chain once it is hurt. The bot now takes 34 to 75 seconds; the user is about 0.7 times the bot.
+- **Guards died before doing anything.** More health by stratum, classes start with their trick ready, shields soften frontal blade blows (`past_guard`), and `guards:` in a stage file posts extra ones (`cast::reinforce`).
+- **54 shots against 419 strikes.** The gun hits harder and earns cells back from kills. A slam dazes what it does not kill.
+- **The first turning puzzle held them for 25 seconds.** `Keyway` knows which way to push and shows it, and wind returns twice as fast.
+- **Things cut through each other.** Gates, shrines and moorings are placed last, clear of each other and of grates (`Plan` in `stage.rs`). Cornices stop at fixtures (`Site::fixtures`) and windows find a clear spot. `nothing_cuts_across_a_window_or_stands_half_over_a_grate` checks 120 towers.
+- **Being hit hid the hitter.** The attacker is ringed and named, and the red stays at the edge of the screen.
+- **The end was a menu.** `Scene::epilogue` and `screens::ending` replace it, with totals for the whole climb (`Tally`).
+- **Second Ascent:** `StageDef::ascend`. `Stage::tier` decides how tough guards are. The slag stops getting faster after the third ascent, because the bot could not outrun it on stratum VI beyond that.
+
+### Sound
+
+The user found the synthesised sound "a bit metallic and AI-ish". It is all gone.
+
+- **Effects** are layered from CC0 recordings by `tools/sounds/build.py`, which pins every source by commit and checksum. No file in the repository may come from a source that forbids redistribution: Sonniss, Freesound and OpenGameArt were all ruled out.
+- **The score** (`audio/score.rs`) is written as chords and a tune and played by sampled instruments. Tension brings instruments in, a Warden doubles the pace, and the ending is in the major.
+- **The echo** (`audio/hall.rs`) has sixteen drifting delays. An eight-delay version rang audibly on measurement, which is the same fault the old sound had.
+- **Nobody has listened to any of this while making it.** It was judged by measurement only: loudness, how soon each sound speaks, how much of it is a pure ringing tone, tuning, and octave. Ask the user which sounds they dislike; each is one short function in `build.py`.
+- Better steam, whooshes, falling stone and grinding exist on bigsoundbank.com (CC0), but the site bars automated downloads. The user could fetch them in a browser.
+
+### The enemy classes
+
+The user asked for RPG-style enemies: a rogue with smoke, a paladin who heals, a warlock with an imp or void walker. A sub-agent designed those and three more, and the user asked for all of them. They said smoke may hide other guards, and that a false ember needs a subtle tell besides turning the tower.
+
+- **Casting** (`cast.rs`) runs after a tower is laid out, with its own random numbers, so a seed still gives the same layout. Ghosts recorded before 24 December met different guards.
+- **Ids:** `Enemy::id` is stable; the place in `World::enemies` is not. Shots, summoned creatures and judgements all refer to ids.
+- **`Told`** is what the world tells each enemy before it steps (smoke, patients, embers, the beat). Enemies answer with an `Action`, and `troupe.rs` carries it out.
+- **Bound creatures** never feed Vampiric Oil, or they could be farmed.
+- **A false ember's tells:** sparks sink, no light on the wall, movement in ticks, a blink every 3.7 seconds, a faint click nearby, and it drifts when the tower turns.
+- Two bugs went at the same time: Wardens that call gargoyles could stop if two were left awake far below, and a piercing shot could miss the enemy after one it killed.
 
 ### Asked for after the first play
 
@@ -67,8 +107,8 @@ Every section is represented. The parts worth knowing:
 
 ## Good next steps
 
-1. Watch the user play. Ask about the dark faces, the pace of the sliding bricks, whether the bell and the glass explain themselves, how turning feels on the D-pad, whether their own returning shots are fun or a nuisance, and how long a Warden takes.
-2. Find out whether their Nintendo-layout controller works; it has never been tested here.
+1. Watch the user play again (`wip/Playtest.bat`). Compare Warden times, hits taken and shots fired with run-01, and ask which sounds they dislike.
+2. Ask about what has not come up yet: the dark faces, the pace of the sliding bricks, whether the bell and the glass explain themselves, and whether their own returning shots are fun or a nuisance.
 3. Use `cargo test forgiveness` (see `README.md`) before and after changing any piece.
 
 ## Working on this machine
@@ -78,4 +118,5 @@ Every section is represented. The parts worth knowing:
 - **The real save:** set `REVOLVE_DATA_DIR` to a scratch folder for windowed runs. `--headless`, `--stage` and `--scene` never write to it.
 - **If the game is running,** the release build cannot replace the exe. It also reads `assets/stages/*.ron` live.
 - **Blocked commands:** `rm -rf` and `wget`, among others, are denied by the user's settings.
-- **Git:** `main`, local only. The first commit is the game as it stood on 23 December, the second is the level spec, and the third is the six features and the first round of fixes. `wip/` is ignored: it holds an old exe and a copy of the user's save, and `wip/solid-platforms/` is already merged.
+- **Git:** `main`, on the user's public GitHub repository. `.github/workflows/release.yml` tests each push and publishes a Windows release from it. Commits use GitHub's no-reply address at the user's request; `wip/before-email-change.bundle` holds the originals.
+- **Git history:** The first commit is the game as it stood on 23 December, the second is the level spec, and the third is the six features and the first round of fixes. `wip/` is ignored: it holds an old exe and a copy of the user's save, and `wip/solid-platforms/` is already merged.

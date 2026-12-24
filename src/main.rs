@@ -49,7 +49,7 @@ Verification:
   --smoke-frames N       exit after N frames
   --scene NAME           title, strata, settings[1-3], loading, play, pause,
                          death, clear, shrine, mooring, ride, arrive, tower,
-                         daily
+                         daily, ending
   --size WxH             render size
   --screenshot FILE      save the last headless frame as a PNG
 ";
@@ -118,6 +118,7 @@ impl Cli {
                         "ride" => Shot::Ride,
                         "arrive" => Shot::Arrive,
                         "tower" => Shot::Tower,
+                        "ending" => Shot::Ending,
                         "daily" => Shot::Daily,
                         other => return Err(format!("unknown scene '{other}'")),
                     })

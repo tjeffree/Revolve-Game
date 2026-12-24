@@ -23,9 +23,9 @@
     ),
     decor: (ribs: 14, rib_metal: true, cornice_every: 7.5, window: Grate, window_density: 0.55, pipes: 13, brass: false),
     mooring: FoundryStack,
-    cast: [(Sootcloak, 0.45), (Archer, 0.3)],
+    cast: [(Sootcloak, 0.7), (Archer, 0.3)], guards: 3,
     warden: (
-        name: "The Furnace Warden", shape: Furnace, hp: 80.0, pace: 0.96, turn: 0.40,
+        name: "The Furnace Warden", shape: Furnace, hp: 165.0, pace: 0.96, turn: 0.40,
         moves: [(Sweep, 2.2), (Slam, 2.2), (Rubble, 1.4)],
     ),
     masonry: (

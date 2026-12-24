@@ -57,7 +57,7 @@ pub const TURN_SPEED: f32 = 11.0;
 const TURN_ACCEL: f32 = 34.0;
 /// Metres of turning in a full wind, and metres regained per second.
 pub const TORQUE: f32 = 30.0;
-const TORQUE_REGAIN: f32 = 5.0;
+const TORQUE_REGAIN: f32 = 10.0;
 const TORQUE_PAUSE: f32 = 0.4;
 /// Seconds before the same window can be entered again.
 const WARP_COOLDOWN: f32 = 0.35;

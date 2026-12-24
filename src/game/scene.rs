@@ -24,7 +24,7 @@ use crate::game::{foes, stage_view::frame_at};
 use crate::math::cylindrical::delta_theta;
 use crate::math::cylindrical::{CylPos, lerp_theta, radial, tangent, wrap_theta};
 use crate::math::rng::Rng;
-use crate::math::{damp, lerp};
+use crate::math::{damp, lerp, smoothstep};
 use glam::{Quat, Vec3, Vec4};
 use std::sync::Arc;
 
@@ -110,6 +110,8 @@ pub struct Scene {
     pub ride: Option<Ride>,
     /// Where a chain is moored, on a tower that was reached by one.
     dock: Option<(f32, f32)>,
+    /// Height of the slag, once it no longer follows the climb.
+    slag: Option<f32>,
 }
 
 /// Smoothly interpolated player position for this frame.
@@ -142,6 +144,7 @@ impl Scene {
             rival: None,
             ride: None,
             dock: None,
+            slag: None,
         }
     }
 
@@ -241,6 +244,44 @@ impl Scene {
         self.paint_hero(&pose, r.facing, feet, side, wind, dt);
         self.ride = Some(ride);
         beats
+    }
+
+    /// After the last gate: rise off the summit as the slag drains away and
+    /// morning comes. `t` is seconds since it opened.
+    pub fn epilogue(&mut self, w: &World, t: f32, dt: f32, aspect: f32) -> FrameData {
+        self.time += dt;
+        self.particles.update(dt);
+        self.damage = 0.0;
+        self.aberration = 0.0;
+        let k = smoothstep(0.0, 16.0, t);
+        let b = w.player.body;
+        let c = &mut self.camera;
+        c.roll = damp(c.roll, 0.0, 1.0, dt);
+        c.theta = wrap_theta(c.theta + (0.035 + 0.025 * k) * dt);
+        c.y = damp(c.y, b.y + 1.6 + 13.0 * k, 0.8, dt);
+        c.zoom = damp(c.zoom, 18.5 + 30.0 * k, 0.8, dt);
+        c.pitch = damp(c.pitch, 3.4 + 7.0 * k, 0.8, dt);
+        self.pose_hero(w, b.theta, b.y, dt);
+        // Down it goes, past everything that was climbed.
+        let slag = lerp(w.rising_y, -70.0, smoothstep(2.0, 18.0, t));
+        self.slag = Some(slag);
+        let mut f = self.draw(w, 1.0, aspect);
+        f.abyss_y = slag;
+        let p = &mut f.palette;
+        let v = Vec3::new;
+        let dawn = smoothstep(3.0, 20.0, t);
+        p.sky_top = p.sky_top.lerp(v(0.030, 0.075, 0.190), dawn);
+        p.sky_low = p.sky_low.lerp(v(0.520, 0.190, 0.080), dawn);
+        p.fog = p.fog.lerp(v(0.135, 0.070, 0.070), dawn);
+        p.fog_density = lerp(p.fog_density, p.fog_density * 0.30, dawn);
+        p.abyss = p.abyss.lerp(v(0.10, 0.025, 0.015), dawn);
+        p.key = p.key.lerp(v(1.0, 0.66, 0.40), dawn);
+        p.key_strength = lerp(p.key_strength, 4.2, dawn);
+        p.ambient_up = p.ambient_up.lerp(v(0.12, 0.14, 0.22), dawn);
+        p.ambient_down = p.ambient_down.lerp(v(0.12, 0.055, 0.035), dawn);
+        p.stars *= 1.0 - dawn;
+        p.storm *= 1.0 - dawn;
+        f
     }
 
     /// From the hunter's boots to the hand that holds the chain.
@@ -605,6 +646,18 @@ impl Scene {
                         self.camera.add_shake(0.25);
                     }
                     Deed::Summon(_) => fx.dust(at(1.0), side * 2.0, 14, grey),
+                    Deed::Vent(_) => {
+                        fx.dust(at(0.6), side * 6.0, 30, Vec3::splat(0.34));
+                        fx.sparks(at(0.8), Vec3::Y, 34, 12.0, hot);
+                        fx.flash(at(1.0), 2.6, hot * 2.4, 0.2);
+                        self.camera.add_shake(0.25);
+                    }
+                    Deed::Recoil(_) => {
+                        fx.ring(at(0.3), 3.4, -6.0, hot * 1.8, 0.5);
+                        fx.sparks(at(1.6), Vec3::Y * 0.3, 40, 11.0, Vec3::new(1.0, 0.7, 0.4));
+                        fx.flash(at(1.6), 1.6, hot * 2.0, 0.2);
+                        self.camera.add_shake(0.35);
+                    }
                     Deed::Roar => {
                         fx.ring(at(3.0), 0.8, 18.0, hot * 2.0, 0.5);
                         fx.sparks(at(3.0), Vec3::Y * 0.3, 50, 13.0, hot);
@@ -690,9 +743,15 @@ impl Scene {
             EventKind::PlayerHurt => {
                 fx.sparks(at(0.0), Vec3::Y * 0.4, 30, 9.0, Vec3::new(1.0, 0.55, 0.25));
                 fx.flash(at(0.0), 1.1, Vec3::new(1.6, 0.5, 0.3), 0.16);
-                self.damage = 0.62;
-                self.aberration = 0.26;
-                self.camera.add_shake(0.34);
+                self.damage = 0.42;
+                self.aberration = 0.07;
+                self.camera.add_shake(0.30);
+                // Point back at whatever did it.
+                let (theta, y) = w.blame_at;
+                let from = world_at(&stage.profile, theta, y, PLAY_OFFSET + 0.3);
+                let red = Vec3::new(2.4, 0.35, 0.18);
+                fx.ring(from, 1.7, -3.2, red, 0.45);
+                fx.ring(from, 0.7, 2.6, red * 0.7, 0.35);
             }
             EventKind::Swallowed => {
                 fx.sparks(at(0.0), Vec3::Y, 40, 11.0, stage.palette.abyss);
@@ -847,6 +906,7 @@ impl Scene {
     fn begin(&self, stage: &Stage, aspect: f32, abyss_y: f32) -> FrameData {
         let c = &self.camera;
         FrameData {
+            reach: (c.zoom - 28.0).max(0.0) * 6.0,
             time: self.time,
             view_proj: c.view_proj(aspect),
             cam_pos: c.eye(),
@@ -880,7 +940,8 @@ impl Scene {
         let stage = &w.stage;
         let mut f = self.begin(stage, aspect, w.rising_y);
         horizon::draw(stage, self.time, &mut f);
-        self.view.draw(stage, w.rising_y, alpha, self.time, &mut f);
+        let slag = self.slag.unwrap_or(w.rising_y);
+        self.view.draw(stage, slag, alpha, self.time, &mut f);
 
         if let Some(k) = &w.warden {
             let mut lights = Vec::new();
@@ -917,7 +978,8 @@ impl Scene {
                     // Walks in behind the wall, but is never lost from view.
                     pos: world_at(&stage.profile, theta, y, r_offset - deep * CRYPT_DEPTH),
                     pixel: hero::PIXEL,
-                    flash: if p.stun > 0.0 { 0.75 } else { -deep },
+                    // Long enough to notice, short enough to see past.
+                    flash: if p.stun > 0.13 { 0.70 } else { -deep },
                     lift: PASS_LIFT + deep * (CRYPT_DEPTH + 2.0),
                     ghost: None,
                 });
@@ -1405,8 +1467,9 @@ impl Scene {
             if (s.y - self.camera.y).abs() > 14.0 {
                 continue;
             }
-            // Set back against the wall so the hunter stands in front of it.
-            let base = frame_at(s.theta, world_at(&w.stage.profile, s.theta, s.y, 0.55));
+            // Back from the edge so that the hunter stands in front of it, but
+            // clear of the trim on the wall.
+            let base = frame_at(s.theta, world_at(&w.stage.profile, s.theta, s.y, 1.0));
             let mut add =
                 |prim, at: Vec3, scale: Vec3, rot: Quat, mat, rgb: [f32; 3], glow: f32| {
                     let m = base * Mat4::from_scale_rotation_translation(scale, rot, at);

@@ -31,6 +31,8 @@ pub struct Hud {
     age: f32,
     /// Seconds behind the ghost (negative is ahead), and how long to show it.
     pub gap: Option<(f32, f32)>,
+    /// What last struck the hunter, and how long to say so.
+    pub sting: Option<(&'static str, f32)>,
 }
 
 const TOAST_TIME: f32 = 4.6;
@@ -61,6 +63,7 @@ impl Hud {
         self.lost = (self.lost - dt * 1.4).max(0.0);
         self.altitude = damp(self.altitude, w.altitude(), 9.0, dt);
         self.gap = self.gap.map(|(g, t)| (g, t - dt)).filter(|g| g.1 > 0.0);
+        self.sting = self.sting.map(|(s, t)| (s, t - dt)).filter(|s| s.1 > 0.0);
         // Toasts queue: only the front one ages.
         if let Some(t) = self.toasts.first_mut() {
             t.age += dt;
@@ -78,6 +81,11 @@ impl Hud {
         self.charges(ui, w);
         self.altimeter(ui, w);
         self.arsenal(ui, w);
+        if let Some((by, left)) = self.sting {
+            let c = RED.mix(PALE_GOLD, 0.45).alpha((left * 2.0).min(1.0));
+            let s = format!("Struck by {by}");
+            ui.text_shadow(FontId::Body, 27.0, 0.6, 48.0, 190.0, Align::Left, c, &s);
+        }
         if let Some(k) = w.warden.as_ref().filter(|k| k.is_awake()) {
             self.duel(ui, w, k);
         }
@@ -134,6 +142,9 @@ impl Hud {
         for d in &k.drops {
             ui.line(at(d.theta), my - 12.0, at(d.theta), my, 2.5, AMBER);
         }
+        if let Some((t, _)) = k.vent {
+            ui.line(at(t) - 14.0, my - 3.0, at(t) + 14.0, my - 3.0, 5.0, RED);
+        }
         for ring in k.rings.iter().filter(|r| r.front > 0.0) {
             for s in [-1.0, 1.0] {
                 let x = at(ring.theta + s * ring.front);
@@ -173,13 +184,17 @@ impl Hud {
             4.0,
         );
         let hx = at(k.heart());
-        let beat = (self.age * 5.0).sin().abs().powi(4);
-        let size = 11.0 + 4.0 * beat;
-        ui.glow(
-            Rect::new(hx - 30.0, my - 30.0, 60.0, 60.0),
-            RED.alpha(0.4 + 0.4 * beat),
-        );
-        ui.diamond(hx, my, size, size, RED, PALE_GOLD, 2.0);
+        if k.is_shut() {
+            ui.diamond(hx, my, 11.0, 11.0, INK, IRON, 2.5);
+        } else {
+            let beat = (self.age * 5.0).sin().abs().powi(4);
+            let size = 11.0 + 4.0 * beat;
+            ui.glow(
+                Rect::new(hx - 30.0, my - 30.0, 60.0, 60.0),
+                RED.alpha(0.4 + 0.4 * beat),
+            );
+            ui.diamond(hx, my, size, size, RED, PALE_GOLD, 2.0);
+        }
         // You.
         ui.line(cx, my + 6.0, cx - 7.0, my + 17.0, 3.0, PALE_GOLD);
         ui.line(cx, my + 6.0, cx + 7.0, my + 17.0, 3.0, PALE_GOLD);

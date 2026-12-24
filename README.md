@@ -5,8 +5,9 @@ Climb six strata, outrun what is rising beneath you, and fight clockwork guards
 with a gothic hunter drawn in pixel art and lit by the 3D world around him.
 
 Written in Rust on a purpose-built engine (`winit` + `wgpu` + `glam`). There are
-no image, model or sound files: stonework, characters, music and effects are all
-generated in code. Only the two fonts are third-party.
+no image or model files: stonework and characters are all generated in code. The
+effects are made from public-domain recordings, and the score is played live by
+recorded strings, organ, harpsichord, bells and drums as you climb.
 
 ## Play
 
@@ -35,7 +36,7 @@ with the GNU toolchain, a full MinGW (for example WinLibs) must be on `PATH`.
 | Dash | Left Shift | RT or B | ZR or A | R2 or Circle |
 | Grapple (hold) | L | LT or LB | ZL or L | L2 or L1 |
 | Interact | E | Y | X | Triangle |
-| Turn the tower | Q / R | D-pad or right stick | D-pad or right stick | D-pad or right stick |
+| Turn the tower | Q / R | Right stick | Right stick | Right stick |
 | Pause | Esc | Menu | + | Options |
 | Menu confirm / back | Enter / Esc | A / B | A / B | Cross / Circle |
 
@@ -46,8 +47,6 @@ The layout is detected automatically. If a pad presents itself to Windows as a
 generic Xbox controller, choose *Settings > Controls > Controller Layout*. Any
 key or button can be rebound there by selecting it and pressing the new one.
 
-The D-pad walks until you use the left stick; from then on it turns the tower.
-*Settings > Controls > D-Pad* fixes it either way.
 
 Moves worth knowing: down in the air slams once you have learned it, and a dash
 breaks out of the slam; before that, down + strike bounces off enemies. Up +
@@ -57,13 +56,13 @@ lists every move you own with the buttons for the device in your hands.
 
 ## Turning the tower
 
-Stand still and hold left or right on the D-pad (Q or R). You and the ledge you
+Stand still and push the right stick left or right (or hold Q or R). You and the ledge you
 are on stay put while the whole tower turns behind you, so distant ledges,
 doors, steam and guards come round to you. It runs on a wind, shown as a gear
 under your hull, that comes back when you let go. Guards lose their footing as
 it moves. A ledge left out of place drifts home a few seconds after you leave
 it. A great brass key in the wall marks a gap that is meant to be crossed this
-way.
+way; push the way its golden arrows run.
 
 ## Shots go all the way round
 
@@ -81,8 +80,42 @@ its health bar is the whole ring unrolled, with you in the middle. Everything it
 sends round the ring can be jumped. If you fall, you can face it again without
 repeating the climb.
 
+Hurt it enough in one go and it shuts its heart, swings round fast and blasts
+steam where you stood, so get clear. Once it is wounded it follows some blows
+with a second.
+
+## Who is standing on it
+
+From the second stratum up, halberdiers and Votaries turn aside most of a strike
+that meets their guard. Shoot them (the gun hits harder than the blade, and a
+kill gives back a cell), get behind them, or slam nearby to daze them.
+
+Besides halberdiers, gargoyles and turrets:
+
+- **Sootcloak** (II up): throws down a cloud of soot and strikes out of it once.
+  Watch for its eyes. Slam to blow the smoke away, or turn the tower and slide
+  its ledge out from under the cloud. Other guards can stand in the smoke too;
+  ledges, arrows, hazards and shots always show through.
+- **Votary** (IV up): a mace up close and a falling light from afar. Badly hurt,
+  it kneels to heal itself or a worse-off guard, twice at most. Two points of
+  damage, a hard turn or a bell breaks the prayer, and the first break drops a
+  hull repair.
+- **Binder** (III up): calls up two imps, or from stratum V a Hollow Walker, on
+  chains of light. Kill it and they go too. Any hit stops it calling. Imps throw
+  cinders and steal hull repairs. A Walker comes through the stone by the
+  shorter way round, swallows shots from the front, and is open after it grabs.
+- **Meridian Archer**: posted a quarter of the way round. Its arrow goes the long
+  way and arrives behind you with a whine. Jump it, or bat it back.
+- **Carillonneur** (III to V): makes every guard nearby strike together, on the
+  last of four beats shown over their heads. A real bell stuns the lot.
+- **False Ember** (III up): not every hull repair is one. Look at which way its
+  sparks go, whether it lights the wall, and whether it just blinked.
+
 ## Other ways to climb
 
+- **Second Ascent** (title screen, once you have reached the top): the same
+  tower with more guards, tougher ones, stronger Wardens and faster slag. There
+  is a third after it, and so on. Best times are kept for the first ascent only.
 - **Daily Tower** (title screen): one layout, two twists and one set of gear,
   the same for everyone on a given day (UTC).
 - **Race your ghost** (Strata Select, Interact on a stratum marked GHOST KEPT):
@@ -123,10 +156,12 @@ repeating the climb.
 | `--stage 3 --scene tower` | Visit its sister tower |
 | `--stage 3 --scene ride` | Watch the ride there |
 | `--scene daily --day 20811` | The daily tower of a given day, counted from 1970 |
+| `--stage 4 --foe Votary` | Practise on one enemy; repeat `--foe` for several |
 | `--autoplay` | Watch the built-in climber |
 | `--dev` | F1-F7 toggle movement tech, F8 repairs, F9 clears |
 | `--headless --scene title --screenshot out.png` | Render any screen offscreen |
 | `--smoke-frames 60` | Exit after 60 frames |
+| `--playtest DIR` | Play as usual, keeping a log and a picture every few seconds in `DIR` |
 
 `WGPU_BACKEND=dx12` or `vulkan` picks the graphics API.
 
@@ -144,7 +179,8 @@ src/app.rs             state machine wiring, loading thread, menus, saves
 src/state.rs           the seven game states and their legal transitions
 src/config.rs          settings and progress, saved as .ron
 src/math/cylindrical.rs  theta/y/r maths, seam wrapping, tower radius spline
-src/engine/            renderer, camera, input, controllers, pixel canvas, audio, UI
+src/engine/            renderer, camera, input, controllers, pixel canvas, UI
+src/engine/audio.rs    mixer; `audio/score.rs` is the music, `audio/hall.rs` the echo
 src/game/              physics, player, platforms, stages, enemies, combat, relics
 src/game/features.rs   what a stage file can ask for, and how it is built
 src/game/pieces.rs     generated set-pieces made from those features
@@ -152,6 +188,10 @@ src/game/props.rs      bells, windows, doors, chains, steam, pylons, facades
 src/game/architecture.rs  shape and skin of the wall, breaches, wreckage
 src/game/horizon.rs    sister towers, traffic, weather, moonlight
 src/game/warden.rs     how the Wardens fight; `warden_view.rs` draws them
+src/game/enemies.rs    how guards think; `enemies/classes.rs` has the classes
+src/game/foes.rs       how they are painted; `foes/classes.rs` has the classes
+src/game/troupe.rs     smoke, judgement, summoning, song; `troupe_view.rs` draws it
+src/game/cast.rs       which guards become which class
 src/game/ghost.rs      ghosts, the daily tower and its twists
 src/game/ferry.rs      the chain ride to and from a sister tower
 src/game/autopilot.rs  the climbing bot that proves stages can be finished
@@ -159,6 +199,8 @@ src/ui/                menus, HUD, loading, settings and shrine screens
 assets/shaders/        WGSL
 assets/stages/         one .ron file per stratum
 assets/towers/         one .ron file per sister tower
+assets/sound/          effects and instrument notes, as small Ogg files
+tools/sounds/          the script that makes them from the original recordings
 ```
 
 Settings and progress live in `%APPDATA%\Revolve` on Windows and
@@ -186,8 +228,22 @@ optional `piston_curve`), `Slope`, `PivotBeam`, `DrumRing`, `GearWheel`,
 **Around the climb**, `masonry` sets the wall's skins, cross-sections and
 breaches; `sky` sets the moon, cloud decks, weather and traffic; and `horizon`
 places the sister towers. `warden` sets who bars the gate and how it fights,
+`cast` says which classes take over which share of the generated guards,
 `mooring` says which tower the first floor's chain runs to, and `quirk` (for
 sister towers) changes gravity, makes the air slide, or calls down lightning.
+
+## Changing sounds
+
+Run from the project folder and any file in `assets/sound/` is used in place of
+the built-in one the next time the game starts, so a sound can be tried by saving
+an Ogg Vorbis file over it. `slash_0` to `slash_3` are takes of one sound: the
+game picks between them. To rebuild them all from the original recordings:
+
+```
+python tools/sounds/build.py CACHE_FOLDER
+```
+
+It needs `curl`, `ffmpeg`, `numpy` and `scipy`.
 
 ## Tests
 
@@ -196,17 +252,22 @@ shaders. It also climbs 24 generated versions of every stratum, climbs every
 set-piece on its own with only the moves owned when it first appears, and plays
 each stratum from start to finish with live enemies.
 
-Three diagnostics help when changing layouts or Wardens:
+Five diagnostics help when changing layouts, Wardens, enemies or sound:
 
 ```
 REVOLVE_STAGE=3   cargo test forgiveness -- --ignored --nocapture
 REVOLVE_HOP=1,17,10 cargo test look_at_hop -- --ignored --nocapture
 cargo test duels -- --ignored --nocapture
+cargo test what_the_classes_cost -- --ignored --nocapture
+REVOLVE_LISTEN=folder cargo test listen -- --ignored
 ```
 
 The first shows how often careless attempts at each kind of hop succeed on
 stratum IV (stages count from 0). The second prints what stands around one hop:
-stage, seed, step. The third times the bot against every Warden.
+stage, seed, step. The third times the bot against every Warden. The fourth
+counts the hits it takes without the enemy classes, with them, and on later
+ascents. The last writes every effect and mood of the music as raw 48 kHz stereo
+floats.
 
 Preview sheets of the pixel art:
 
@@ -215,7 +276,10 @@ REVOLVE_SHEET=hero.png cargo test sprite_sheet -- --ignored
 REVOLVE_FOES=foes.png  cargo test foe_sheet    -- --ignored
 ```
 
-## Fonts
+## Credits
 
-Cinzel and Rajdhani, both under the SIL Open Font License; the licence texts are
-in `assets/fonts/`.
+**Fonts:** Cinzel and Rajdhani, both under the SIL Open Font License; the licence
+texts are in `assets/fonts/`.
+
+**Sound:** public-domain (CC0) recordings by Versilian Studios, Ivy Audio,
+Karoryfer Samples and Kenney. `assets/sound/CREDITS.md` has the details.

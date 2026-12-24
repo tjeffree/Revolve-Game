@@ -23,9 +23,9 @@
     ),
     decor: (ribs: 10, rib_metal: false, cornice_every: 11.0, window: Glass, window_density: 0.42, pipes: 0, brass: true),
     mooring: LeaningSpire,
-    cast: [(Archer, 0.25), (Carillonneur, 0.3), (Sootcloak, 0.4), (Binder, 0.45), (FalseEmber, 0.2)],
+    cast: [(Archer, 0.25), (Carillonneur, 0.4), (Sootcloak, 0.6), (Binder, 0.6), (FalseEmber, 0.2)], guards: 3,
     warden: (
-        name: "The Bell Warden", shape: Bell, hp: 95.0, pace: 1.00, turn: 0.44,
+        name: "The Bell Warden", shape: Bell, hp: 195.0, pace: 1.00, turn: 0.44,
         moves: [(Toll, 2.6), (Slam, 1.8), (Roost, 1.2)],
     ),
     masonry: (

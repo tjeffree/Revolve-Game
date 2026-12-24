@@ -81,11 +81,14 @@ impl Enemy {
     pub(super) fn train(&mut self, stage: usize, course: &Course) {
         self.craft.tier = stage;
         self.craft.litanies = 2;
-        self.craft.rest = match self.kind {
-            EnemyKind::Sootcloak => 0.6,
-            EnemyKind::Votary => 2.0,
-            _ => 0.4,
-        };
+        // They know what they are there to do, and get on with it.
+        self.craft.rest = 0.0;
+        if !matches!(
+            self.kind,
+            EnemyKind::Halberdier | EnemyKind::Gargoyle | EnemyKind::Turret
+        ) {
+            self.cooldown = 0.25;
+        }
         if self.kind == EnemyKind::FalseEmber {
             // It has swallowed the real one that used to be here.
             self.craft.loot = course.props.iter().position(|p| {

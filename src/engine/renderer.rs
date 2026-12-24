@@ -1269,8 +1269,8 @@ impl Renderer {
         ui.atlas.dirty = false;
 
         // Instance data: slot 0 is the identity used by static geometry.
-        let visible =
-            |y0: f32, y1: f32| y1 > frame.cam_y - VIEW_SPAN && y0 < frame.cam_y + VIEW_SPAN;
+        let span = VIEW_SPAN + frame.reach;
+        let visible = |y0: f32, y1: f32| y1 > frame.cam_y - span && y0 < frame.cam_y + span;
         let mut cyl = vec![CylInstance::IDENTITY];
         cyl.extend(frame.cyl.iter().map(|c| c.inst));
         self.cyl_inst.write(&self.device, &self.queue, &cyl);

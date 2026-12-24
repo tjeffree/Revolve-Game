@@ -22,7 +22,8 @@ const BULK: f32 = 1.7;
 pub const RING_HEIGHT: f32 = 0.9;
 pub const BEAM_HEIGHT: f32 = 1.35;
 pub const CHARGE_HEIGHT: f32 = 1.9;
-const RING_SPEED: f32 = 11.0;
+/// Well above a run, so that a ring overtakes anyone fleeing it cleanly.
+const RING_SPEED: f32 = 13.5;
 const WAKE_TIME: f32 = 2.4;
 pub const DEATH_TIME: f32 = 2.8;
 /// Damage taken by the breastplate, a stuck fist and the heart.
@@ -31,6 +32,15 @@ const HAND: f32 = 1.0;
 const HEART: f32 = 1.6;
 /// Seconds a marked stone hangs before it falls.
 const DROP_TIME: f32 = 1.0;
+/// Share of its strength it will lose in one opening before it slams its
+/// heart shut and whips round.
+const OPENING: f32 = 0.15;
+/// How long that takes, and how fast it turns.
+const RECOIL_TIME: f32 = 1.25;
+const RECOIL_TURN: f32 = 3.4;
+/// The shut heart vents: how long after, and how far to either side in metres.
+pub const VENT_TIME: f32 = 0.60;
+pub const VENT_REACH: f32 = 2.3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub enum WardenMove {
@@ -85,6 +95,8 @@ pub enum Mood {
     Act(WardenMove),
     /// Recovering, and open.
     Spent(WardenMove),
+    /// Hurt too much at once: the heart is shut, and it is coming round.
+    Recoil,
     Dying,
     Dead,
 }
@@ -132,6 +144,9 @@ pub enum Deed {
     Bolt(f32),
     /// Call a gargoyle down at this bearing.
     Summon(f32),
+    /// The heart has slammed shut at this bearing, and then vented there.
+    Recoil(f32),
+    Vent(f32),
     /// Lost a third of its strength.
     Roar,
     Fallen,
@@ -150,6 +165,7 @@ pub struct Warden {
     pub def: WardenDef,
     /// Height of its floor.
     pub y: f32,
+
     /// Bearing of its face. The heart is opposite.
     pub theta: f32,
     pub hp: f32,
@@ -161,10 +177,16 @@ pub struct Warden {
     pub rings: Vec<Ring>,
     pub beam: Option<Beam>,
     pub drops: Vec<Drop>,
+    /// Where the heart was when it shut, and seconds since.
+    pub vent: Option<(f32, f32)>,
     pub flash: f32,
     /// Lap direction of a charge.
     pub lap: f32,
     last: Option<WardenMove>,
+    /// Damage taken through the heart since it last shut.
+    bled: f32,
+    /// This blow follows straight on from another.
+    chained: bool,
     fired: u32,
     /// Last swing to hit, and how often it has.
     struck: (u32, u32),
@@ -175,6 +197,7 @@ impl Warden {
     pub fn new(def: WardenDef, y: f32, theta: f32, seed: u64) -> Self {
         Self {
             y,
+
             theta: wrap_theta(theta),
             hp: def.hp,
             mood: Mood::Dormant,
@@ -183,9 +206,12 @@ impl Warden {
             rings: vec![],
             beam: None,
             drops: vec![],
+            vent: None,
             flash: 0.0,
             lap: 1.0,
             last: None,
+            bled: 0.0,
+            chained: false,
             fired: 0,
             struck: (0, 0),
             rng: Rng::new(seed ^ 0xB055),
@@ -232,7 +258,9 @@ impl Warden {
             WardenMove::Charge => 1.15,
             WardenMove::Toll => 0.95,
         };
-        s / self.pace()
+        // The second of two blows comes quicker, but never without warning.
+        let hurry = if self.chained { 0.72 } else { 1.0 };
+        (s * hurry / self.pace()).max(0.45)
     }
 
     fn spent_time(m: WardenMove) -> f32 {
@@ -267,6 +295,7 @@ impl Warden {
     /// play radius of the floor.
     pub fn step(&mut self, hunter: (f32, f32), r: f32, dt: f32, out: &mut Vec<Deed>) {
         self.t += dt;
+
         self.flash = (self.flash - dt * 6.0).max(0.0);
         self.step_works(r, dt, out);
         let level = (hunter.1 - self.y).abs() < 7.0;
@@ -282,14 +311,8 @@ impl Warden {
             Mood::Stalk => {
                 self.face(hunter.0, self.def.turn * pace, dt);
                 if self.t > 0.9 / pace && level && self.beam.is_none() {
-                    let m = self.choose();
-                    self.last = Some(m);
-                    // Aim at the hunter, as far round as an arm can reach.
-                    let off = delta_theta(self.theta, hunter.0).clamp(-REACH, REACH);
-                    self.mark = wrap_theta(self.theta + off);
-                    self.lap = if off >= 0.0 { 1.0 } else { -1.0 };
-                    self.enter(Mood::Tell(m));
-                    out.push(Deed::Tell(m));
+                    self.chained = false;
+                    self.aim(hunter.0, out);
                 }
             }
             Mood::Tell(m) => {
@@ -300,7 +323,21 @@ impl Warden {
             }
             Mood::Act(m) => {
                 if self.act(m, dt, out) {
-                    self.enter(Mood::Spent(m));
+                    // Once it is hurt, one blow may lead straight into another.
+                    let odds = [0.0, 0.45, 0.75][self.phase() as usize];
+                    if !self.chained && level && self.beam.is_none() && self.rng.chance(odds) {
+                        self.chained = true;
+                        self.aim(hunter.0, out);
+                    } else {
+                        self.chained = false;
+                        self.enter(Mood::Spent(m));
+                    }
+                }
+            }
+            Mood::Recoil => {
+                self.face(hunter.0, RECOIL_TURN, dt);
+                if self.t > RECOIL_TIME {
+                    self.enter(Mood::Stalk);
                 }
             }
             Mood::Spent(m) => {
@@ -314,6 +351,23 @@ impl Warden {
                 }
             }
         }
+    }
+
+    /// Settle on a blow, and on where it will land.
+    fn aim(&mut self, hunter: f32, out: &mut Vec<Deed>) {
+        let m = self.choose();
+        self.last = Some(m);
+        // As far round toward the hunter as an arm can reach.
+        let off = delta_theta(self.theta, hunter).clamp(-REACH, REACH);
+        self.mark = wrap_theta(self.theta + off);
+        self.lap = if off >= 0.0 { 1.0 } else { -1.0 };
+        self.enter(Mood::Tell(m));
+        out.push(Deed::Tell(m));
+    }
+
+    /// The heart is shut, and a blow there does no more than on the plate.
+    pub fn is_shut(&self) -> bool {
+        self.mood == Mood::Recoil
     }
 
     fn face(&mut self, to: f32, speed: f32, dt: f32) {
@@ -430,7 +484,18 @@ impl Warden {
             }
         }
         self.drops.retain(|d| d.t < DROP_TIME + 0.25);
+        if let Some((theta, t)) = &mut self.vent {
+            let before = *t;
+            *t += dt;
+            if before < VENT_TIME && *t >= VENT_TIME {
+                out.push(Deed::Vent(*theta));
+            }
+            if *t > VENT_TIME + 0.35 {
+                self.vent = None;
+            }
+        }
         if !self.stands() {
+            self.vent = None;
             (self.rings, self.drops) = (vec![], vec![]);
             self.beam = None;
         }
@@ -461,6 +526,13 @@ impl Warden {
             && near(b.theta, 0.35)
         {
             return Some(b.dir);
+        }
+        if let Some((at, t)) = self.vent
+            && (VENT_TIME..VENT_TIME + 0.12).contains(&t)
+            && near(at, VENT_REACH)
+            && feet < 3.0
+        {
+            return Some(if across(at) >= 0.0 { 1.0 } else { -1.0 });
         }
         for d in &self.drops {
             let landing = (DROP_TIME..DROP_TIME + 0.12).contains(&d.t);
@@ -549,6 +621,7 @@ impl Warden {
         let before = self.phase();
         let done = amount
             * match part {
+                Part::Heart if self.is_shut() => PLATE,
                 Part::Heart => HEART,
                 Part::Hand => HAND,
                 Part::Plate => PLATE,
@@ -559,10 +632,27 @@ impl Warden {
             self.hp = 0.0;
             self.enter(Mood::Dying);
             out.push(Deed::Fallen);
-        } else if self.phase() > before {
-            out.push(Deed::Roar);
+        } else {
+            if self.phase() > before {
+                out.push(Deed::Roar);
+            }
+            if part == Part::Heart && !self.is_shut() {
+                self.bled += done;
+            }
+            if self.bled >= self.def.hp * OPENING {
+                self.recoil(out);
+            }
         }
         done
+    }
+
+    /// Slam the heart shut, vent whoever was at it, and whip round.
+    fn recoil(&mut self, out: &mut Vec<Deed>) {
+        self.bled = 0.0;
+        let at = self.heart();
+        self.vent = Some((at, 0.0));
+        self.enter(Mood::Recoil);
+        out.push(Deed::Recoil(at));
     }
 
     // --- For drawing ------------------------------------------------------------
@@ -715,11 +805,62 @@ mod tests {
         assert_eq!(w.struck_part(&area, R).unwrap().0, Part::Hand);
         let mut out = vec![];
         w.wound(Part::Hand, 31.0, &mut out);
+        assert!(!w.is_shut(), "only the heart can be shut");
         assert_eq!((out.as_slice(), w.phase()), (&[Deed::Roar][..], 1));
         w.wound(Part::Heart, 100.0, &mut out);
         assert_eq!(out.last(), Some(&Deed::Fallen));
         assert!(!w.stands() && w.struck_part(&area, R).is_none());
         until(&mut w, 1.0, |w| w.mood == Mood::Dead);
+    }
+
+    #[test]
+    fn too_much_at_once_shuts_the_heart_and_brings_it_round() {
+        let mut w = warden(&[WardenMove::Volley]);
+        until(&mut w, 1.0, |w| w.mood == Mood::Stalk);
+        let hunter = w.heart();
+        let mut out = vec![];
+        while !w.is_shut() {
+            assert!(out.is_empty());
+            w.wound(Part::Heart, 1.0, &mut out);
+        }
+        assert_eq!(out, [Deed::Recoil(hunter)]);
+        let lost = 1.0 - w.hp / w.def.hp;
+        assert!((0.14..0.20).contains(&lost), "lost {lost}");
+        assert!(w.wound(Part::Heart, 4.0, &mut out) < 1.5, "still open");
+        // There is time to get clear of it, but not to stand there.
+        let (mut burnt, mut clear, mut t) = (None, true, 0.0);
+        while w.mood != Mood::Stalk {
+            w.step((hunter, 50.0), R, DT, &mut out);
+            t += DT;
+            if w.hits(&body(hunter, 0.0), R, DT).is_some() && burnt.is_none() {
+                burnt = Some(t);
+            }
+            clear &= w.hits(&body(hunter + 3.0 / R, 0.0), R, DT).is_none();
+        }
+        assert!(burnt.is_some_and(|t| t > 0.5) && clear, "{burnt:?} {clear}");
+        // And it ends up facing the hunter.
+        assert!(delta_theta(w.theta, hunter).abs() < 0.1);
+        assert!(!w.is_shut());
+    }
+
+    #[test]
+    fn a_hurt_warden_follows_one_blow_with_another() {
+        let mut w = warden(&[WardenMove::Slam, WardenMove::Volley]);
+        let mut chained = |hp: f32| {
+            w.hp = w.def.hp * hp;
+            let (mut runs, mut seen) = (0, 0);
+            for _ in 0..12 {
+                until(&mut w, 1.0, |w| matches!(w.mood, Mood::Act(_)));
+                until(&mut w, 1.0, |w| !matches!(w.mood, Mood::Act(_)));
+                seen += 1;
+                runs += matches!(w.mood, Mood::Tell(_)) as u32;
+                until(&mut w, 1.0, |w| !matches!(w.mood, Mood::Spent(_)));
+            }
+            (runs, seen)
+        };
+        assert_eq!(chained(1.0).0, 0, "fresh, it takes its time");
+        let (runs, seen) = chained(0.2);
+        assert!(runs >= 3 && runs < seen, "{runs} of {seen}");
     }
 
     #[test]

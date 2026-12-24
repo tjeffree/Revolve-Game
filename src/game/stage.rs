@@ -19,6 +19,7 @@ use crate::game::platforms::{Anchor, Course, Hazard, HazardKind, Platform, Platf
 #[cfg(test)]
 use crate::game::platforms::{Look, Sweep};
 use crate::game::player::{Tech, TechSet};
+use crate::game::props::PropKind;
 use crate::game::warden::WardenDef;
 use crate::math::cylindrical::{CylAabb, TowerProfile, delta_theta, wrap_theta};
 use crate::math::rng::Rng;
@@ -290,6 +291,12 @@ pub struct StageDef {
     /// the suitable ones that each takes.
     #[serde(default)]
     pub cast: Vec<(EnemyKind, f32)>,
+    /// Extra guards posted on ledges that generation left empty.
+    #[serde(default)]
+    pub guards: u32,
+    /// How many times the tower has been climbed before; see [`Self::ascend`].
+    #[serde(skip)]
+    ascent: u32,
     /// Sister tower whose chain is moored at the first floor.
     #[serde(default)]
     pub mooring: Option<TowerSilhouette>,
@@ -335,6 +342,22 @@ impl StageDef {
 
     pub fn height(&self) -> f32 {
         self.sections.last().map_or(0.0, |s| s.top)
+    }
+
+    /// Harden a stratum for somebody who has already been to the top `n`
+    /// times. The layout stays as fair as it was; only what is on it changes.
+    pub fn ascend(&mut self, n: u32) {
+        let k = n as f32;
+        self.ascent = n;
+        self.guards += 2 * n;
+        // Any faster and the last strata cannot be outrun.
+        self.rising.speed *= 1.0 + 0.10 * k.min(2.0);
+        self.rising.max_lag *= 1.0 - 0.06 * k.min(2.0);
+        if let Some(w) = &mut self.warden {
+            w.hp *= 1.0 + 0.30 * k;
+            w.pace *= 1.0 + 0.06 * k.min(5.0);
+            w.turn *= 1.0 + 0.08 * k.min(5.0);
+        }
     }
 
     /// Leave out every gap that can only be crossed by turning the tower.
@@ -462,6 +485,8 @@ pub struct Mooring {
 #[derive(Debug, Clone)]
 pub struct Stage {
     pub index: usize,
+    /// How hardened its guards are: the stratum, and more on later ascents.
+    pub tier: usize,
     pub def: StageDef,
     pub seed: u64,
     pub profile: TowerProfile,
@@ -688,13 +713,64 @@ fn way_up(platforms: &[Platform], profile: &TowerProfile, top: f32) -> (f32, Hat
     (arrival, hatch)
 }
 
+/// Bearings on one floor that are already spoken for, in metres from where
+/// the route arrives.
+struct Plan {
+    arrival: f32,
+    r: f32,
+    /// Middle and half width of each.
+    taken: Vec<(f32, f32)>,
+}
+
+impl Plan {
+    fn new(arrival: f32, hatch: Hatch, r: f32) -> Self {
+        let taken = match hatch {
+            Hatch::At { theta, half } => vec![(delta_theta(arrival, theta) * r, half)],
+            _ => vec![],
+        };
+        Self { arrival, r, taken }
+    }
+
+    /// Keep out from under anything low over a floor at `y`.
+    fn avoid(&mut self, boxes: impl Iterator<Item = CylAabb>, y: f32) {
+        for b in boxes.filter(|b| b.y_max > y + 0.1 && b.y_min < y + 4.0) {
+            let at = delta_theta(self.arrival, b.theta) * self.r;
+            self.taken.push((at, b.half_theta * self.r));
+        }
+    }
+
+    /// The nearest place to `want` metres along, on the same side of the
+    /// opening if possible, where something `half` wide stands clear.
+    fn place(&mut self, want: f32, half: f32) -> f32 {
+        let around = std::f32::consts::PI * self.r;
+        let free = |x: f32| {
+            let clear = |(at, w): &(f32, f32)| {
+                let d = delta_theta(x / self.r, at / self.r).abs() * self.r;
+                d > w + half + 0.35
+            };
+            self.taken.iter().all(clear)
+        };
+        let out = want.signum();
+        let steps = (around / 0.25) as i32;
+        let x = (0..steps)
+            .map(|k| want + out * k as f32 * 0.25)
+            .chain((0..steps).map(|k| want - out * k as f32 * 0.25))
+            .find(|x| free(*x))
+            .unwrap_or(want);
+        self.taken.push((x, half));
+        wrap_theta(self.arrival + x / self.r)
+    }
+}
+
 /// Deterministically expand a stage definition; no climbability guarantee.
 pub fn expand(index: usize, def: &StageDef, seed: u64) -> Stage {
     let profile = TowerProfile::new(def.profile.clone());
     let mut b = Builder::new(&profile);
     let mut shrines = vec![];
     let mut mooring = None;
-    let mut gate = 0.0;
+    // Each floor above the ground: its height, where the route arrives, how
+    // it opens, and the shrine it was promised.
+    let mut floors: Vec<(f32, f32, Hatch, Option<f32>)> = vec![];
     // Posts that casting may hand to somebody else.
     let mut open: Vec<usize> = vec![];
     b.terrace(0.0, Hatch::None);
@@ -744,21 +820,42 @@ pub fn expand(index: usize, def: &StageDef, seed: u64) -> Stage {
         // Where the critical path meets the terrace.
         let (arrival, hatch) = way_up(&b.platforms, &profile, s.top);
         b.terrace(s.top, hatch);
-        if let Some(offset) = s.shrine {
+        floors.push((s.top, arrival, hatch, s.shrine));
+        floor = s.top;
+    }
+    // Only now that everything else is up can the floors be furnished: on
+    // stone, clear of the way up, of the ledges above, and of each other.
+    let mut gate = 0.0;
+    for (i, (y, arrival, hatch, shrine)) in floors.iter().copied().enumerate() {
+        let r = play_radius(&profile, y);
+        let mut plan = Plan::new(arrival, hatch, r);
+        let ledges = b.platforms.iter().filter(|p| !p.terrace);
+        plan.avoid(ledges.map(|p| p.home), y);
+        let doors = b.props.iter().filter_map(|p| match p.kind {
+            PropKind::Door { .. } => Some(CylAabb::new(p.theta, 1.45 / r, p.y, p.y + 3.2)),
+            PropKind::Window { .. } => Some(CylAabb::new(p.theta, 1.9 / r, p.y - 2.3, p.y + 2.9)),
+            PropKind::Chain { .. } | PropKind::Plume { .. } | PropKind::Facade { .. } => {
+                Some(p.area(r))
+            }
+            _ => None,
+        });
+        plan.avoid(doors, y);
+        if i + 1 == floors.len() {
+            gate = plan.place(-4.5, 1.95);
+        }
+        if let Some(offset) = shrine {
             shrines.push(Shrine {
-                theta: wrap_theta(arrival + offset / play_radius(&profile, s.top)),
-                y: s.top,
+                theta: plan.place(offset, 1.35),
+                y,
             });
         }
         if let Some(to) = def.mooring.filter(|_| i == 0) {
             mooring = Some(Mooring {
-                theta: wrap_theta(arrival - 7.0 / play_radius(&profile, s.top)),
-                y: s.top,
+                theta: plan.place(-7.0, 1.2),
+                y,
                 to,
             });
         }
-        floor = s.top;
-        gate = wrap_theta(arrival - 4.5 / play_radius(&profile, s.top));
     }
     lay_stone(&mut b.platforms, &profile);
     let mut course = Course::new(b.platforms, b.hazards, b.anchors).with_props(b.props);
@@ -772,6 +869,7 @@ pub fn expand(index: usize, def: &StageDef, seed: u64) -> Stage {
     let (drums, hoists) = (b.drums, b.hoists);
     Stage {
         index,
+        tier: index + 2 * def.ascent as usize,
         gate,
         palette: def.look(),
         height: def.height(),
@@ -1199,7 +1297,7 @@ mod tests {
                                 | K::Door { .. }
                                 | K::Chain { .. }
                                 | K::Pylon
-                                | K::Keyway
+                                | K::Keyway { .. }
                         )
                 }) || s
                     .course

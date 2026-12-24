@@ -97,7 +97,8 @@ fn fs_composite(in: FsIn) -> @location(0) vec4<f32> {
     let lum = dot(col, vec3<f32>(0.2126, 0.7152, 0.0722));
     col = mix(col, vec3<f32>(lum) * vec3<f32>(0.86, 0.92, 1.06), post.desaturate);
     col *= 1.0 - post.vignette * smoothstep(0.12, 0.62, r2);
-    col = mix(col, vec3<f32>(0.55, 0.02, 0.01), post.damage * smoothstep(0.06, 0.45, r2));
+    // Red at the edges only: the middle is where whatever hit you is.
+    col = mix(col, vec3<f32>(0.55, 0.02, 0.01), post.damage * smoothstep(0.16, 0.62, r2));
     col += (grain(in.clip.xy) - 0.5) * 0.022 * sqrt(col);
     col = max(col, vec3<f32>(0.0)) * (1.0 - post.fade);
     if (post.encode_srgb > 0.5) {

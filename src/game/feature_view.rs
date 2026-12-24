@@ -573,7 +573,7 @@ fn bake_prop(
             out.facades.push((index, geo.dynamic.len()));
             geo.dynamic.push(m);
         }
-        PropKind::Keyway => {
+        PropKind::Keyway { .. } => {
             // A dark lock set deep in the wall.
             add(
                 Prim::Gear,
@@ -1037,7 +1037,7 @@ fn draw_prop(
             ember_sparks(at + bob + away * 0.1, time, p.theta * 9.0, 1.0, out);
             lights.push((at + bob + away * 0.4, 5.0, c * 3.0));
         }
-        PropKind::Keyway => {
+        PropKind::Keyway { push } => {
             // The key turns with the tower, and points the way otherwise.
             let turn = Quat::from_rotation_z(-stage.course.turn * 3.0);
             let wall = frame_at(p.theta, world_at(profile, p.theta, p.y, 0.35));
@@ -1058,15 +1058,18 @@ fn draw_prop(
                 [1.8; 3],
                 0.0,
             );
-            let beat = 0.6 + 0.4 * (time * 2.6).sin();
             let c = Vec3::new(1.0, 0.74, 0.32);
-            // Two arrowheads, one either side.
-            for s in [-1.0, 1.0] {
+            let mut beat = 0.0;
+            // Three arrowheads running the way to push, one after another.
+            for k in 0..3 {
+                let run = (time * 1.5 - k as f32 * 0.22).rem_euclid(1.0);
+                let lit = (1.0 - (run - 0.2).abs() * 3.0).max(0.0);
+                beat = f32::max(beat, lit);
                 for y in [0.28f32, -0.28] {
-                    let tilt = Quat::from_rotation_z(-s * y.signum() * 0.85);
-                    let at = v(s * 1.75, y, 0.1);
+                    let tilt = Quat::from_rotation_z(-push * y.signum() * 0.85);
+                    let at = v(push * (1.65 + 0.72 * k as f32), y, 0.1);
                     let m = place(at, v(0.80, 0.16, 0.16), tilt);
-                    part(Prim::Box, m, Mat::Emissive, c.to_array(), 2.6 * beat);
+                    part(Prim::Box, m, Mat::Emissive, c.to_array(), 0.7 + 3.4 * lit);
                 }
             }
             glow(out, at, 1.8, c * 0.16 * beat);

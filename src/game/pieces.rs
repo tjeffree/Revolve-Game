@@ -413,7 +413,9 @@ impl PieceKind {
             Self::Turnkey => {
                 let w = 4.6;
                 let sign = s.along(c.theta, c.half * 0.3);
-                s.b.prop(Prop::new(PropKind::Keyway, sign, c.y + 3.3));
+                // The ledge ahead comes to you if the wall goes the other way.
+                let key = PropKind::Keyway { push: -s.dir };
+                s.b.prop(Prop::new(key, sign, c.y + 3.3));
                 let theta = s.along(c.theta, c.half + rng.range(13.0, 17.0) + w * 0.5);
                 s.land(theta, c.y + rise.min(2.4), w)
             }

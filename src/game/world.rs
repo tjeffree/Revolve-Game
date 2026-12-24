@@ -100,6 +100,37 @@ pub enum Harm {
     Warden,
 }
 
+impl Harm {
+    /// To follow "Struck by" or "Felled by".
+    pub fn name(self) -> &'static str {
+        match self {
+            Harm::Slag => "the slag",
+            Harm::Hazard(HazardKind::Steam) => "scalding steam",
+            Harm::Hazard(HazardKind::Arc) => "a live rail",
+            Harm::Hazard(HazardKind::Spikes) => "spikes",
+            Harm::Lightning => "lightning",
+            Harm::Judgement => "a Votary's judgement",
+            Harm::Bolt => "a bolt",
+            Harm::LongShot => "a shot from round the tower",
+            Harm::OwnShot => "your own shot, come home",
+            Harm::Warden => "the Warden",
+            Harm::Foe(k) => match k {
+                EnemyKind::Halberdier => "a Halberdier",
+                EnemyKind::Gargoyle => "a Gargoyle",
+                EnemyKind::Turret => "a Turret's beam",
+                EnemyKind::Sootcloak => "a Sootcloak",
+                EnemyKind::Votary => "a Votary's mace",
+                EnemyKind::Binder => "a Binder",
+                EnemyKind::Imp => "an Imp",
+                EnemyKind::HollowWalker => "a Hollow Walker",
+                EnemyKind::Archer => "a Meridian Archer",
+                EnemyKind::Carillonneur => "a Carillonneur",
+                EnemyKind::FalseEmber => "a False Ember",
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Died,
@@ -150,8 +181,11 @@ pub struct World {
     pub strikes: Vec<Strike>,
     next_strike: f32,
     pub smokes: Vec<Smoke>,
-    /// Set just before each call to [`World::hurt`].
+    /// What did it, and where: set just before each call to [`World::hurt`].
     pub blame: Option<Harm>,
+    pub blame_at: (f32, f32),
+    /// Blows taken on this climb.
+    pub hits: u32,
 }
 
 /// Lightning gathering over a bearing.
@@ -182,7 +216,7 @@ impl World {
         let enemies = stage
             .spawns
             .iter()
-            .map(|s| Enemy::spawn(s, stage.index, &stage.course, &stage.profile))
+            .map(|s| Enemy::spawn(s, stage.tier, &stage.course, &stage.profile))
             .collect();
         // Fixed by the seed, so a retry meets the same shrines.
         let mut rng = Rng::new(stage.seed ^ (0x5A1E * (stage.index as u64 + 1)));
@@ -221,6 +255,8 @@ impl World {
             next_strike: 4.0,
             smokes: Vec::new(),
             blame: None,
+            blame_at: (0.0, 0.0),
+            hits: 0,
             player,
             tech,
             time: 0.0,
@@ -456,6 +492,7 @@ impl World {
                 10.0
             };
             self.blame = Some(Harm::Hazard(h.kind));
+            self.blame_at = (h.aabb.theta, h.aabb.y_min + 0.6);
             self.hurt(1, away * 6.0, lift);
         }
     }
@@ -481,6 +518,7 @@ impl World {
         self.emit(EventKind::Swallowed);
         self.player.iframes = 0.0;
         self.blame = Some(Harm::Slag);
+        self.blame_at = (self.player.body.theta, self.player.body.y);
         self.hurt(1, 0.0, 0.0);
         if self.outcome.is_some() {
             return;
@@ -536,6 +574,7 @@ impl World {
             return false;
         }
         self.hull -= amount;
+        self.hits += 1;
         self.player.iframes = crate::game::player::HURT_IFRAMES;
         self.player.launch(vx, vy, 0.20);
         self.hitstop = 0.085;
@@ -590,6 +629,7 @@ impl World {
                     Some(_) => Harm::Judgement,
                     None => Harm::Lightning,
                 });
+                self.blame_at = (s.theta, s.y + 1.2);
                 self.hurt(1, off.signum() * 7.0, 8.0);
             }
         }
@@ -1194,20 +1234,36 @@ mod tests {
                 w.start_at_warden();
                 let mut bot = Autopilot::new(seed);
                 let (mut t, mut hurt) = (0.0, 0);
+                let mut by = std::collections::BTreeMap::new();
                 while w.outcome.is_none() && t < 240.0 {
                     let a = bot.play(&w);
                     w.step(&a, SIM_DT);
                     t += SIM_DT;
-                    hurt += w
-                        .events
-                        .iter()
-                        .filter(|e| e.kind == EventKind::PlayerHurt)
-                        .count();
+                    let hit = |e: &&Event| e.kind == EventKind::PlayerHurt;
+                    if w.events.iter().filter(hit).count() > 0 {
+                        hurt += 1;
+                        let k = w.warden.as_ref().unwrap();
+                        let near = |f: bool, s: &str| if f { s.to_string() } else { String::new() };
+                        let r = play_radius(&w.stage.profile, k.y);
+                        let here = w.player.body.theta;
+                        let ring = k
+                            .rings
+                            .iter()
+                            .any(|x| (delta_theta(x.theta, here).abs() - x.front).abs() * r < 1.6);
+                        let what = format!(
+                            "{:?} {}{}{}",
+                            w.blame.unwrap(),
+                            near(ring, "ring "),
+                            near(k.beam.is_some(), "beam "),
+                            near(!k.drops.is_empty(), "stones "),
+                        );
+                        *by.entry(what).or_insert(0) += 1;
+                    }
                     w.events.clear();
                     w.hull = w.max_hull;
                 }
                 let left = w.warden.as_ref().map_or(0.0, |k| k.hp);
-                println!("stratum {i} seed {seed}: {t:.0} s, hurt {hurt} times, {left:.0} left");
+                println!("stratum {i} seed {seed}: {t:.0} s, hurt {hurt}, {left:.0} left {by:?}");
             }
         }
     }

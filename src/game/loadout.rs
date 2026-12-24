@@ -137,7 +137,7 @@ impl Blade {
 impl Gun {
     pub fn stats(self) -> GunStats {
         let base = GunStats {
-            damage: 2.0,
+            damage: 3.0,
             speed: 25.0,
             life: 0.75,
             pellets: 1,
@@ -151,7 +151,7 @@ impl Gun {
         match self {
             Gun::BoltCaster => base,
             Gun::CrossbowRailgun => GunStats {
-                damage: 4.5,
+                damage: 7.0,
                 speed: 62.0,
                 life: 0.42,
                 pierce: true,
@@ -161,7 +161,7 @@ impl Gun {
                 ..base
             },
             Gun::AlchemicalFlak => GunStats {
-                damage: 1.1,
+                damage: 1.7,
                 speed: 23.0,
                 life: 0.30,
                 orbits: false,
@@ -171,7 +171,7 @@ impl Gun {
                 ..base
             },
             Gun::ArcThrower => GunStats {
-                damage: 1.8,
+                damage: 2.6,
                 arc: true,
                 orbits: false,
                 cooldown: 0.32,
@@ -198,18 +198,18 @@ impl Loadout {
 
     pub fn max_ammo(&self) -> f32 {
         if self.has(Relic::CoolantSigil) {
-            5.0
+            6.0
         } else {
-            3.0
+            4.0
         }
     }
 
     /// Ammo cells recovered per second.
     pub fn ammo_rate(&self) -> f32 {
         if self.has(Relic::CoolantSigil) {
-            1.1
+            1.8
         } else {
-            0.55
+            0.9
         }
     }
 
@@ -378,7 +378,7 @@ impl Offer {
                 Relic::MillstoneKey => {
                     "Turn the tower half as far again, and grind guards as it goes."
                 }
-                Relic::CometCore => "Shots strike twice as hard past the far side, and never you.",
+                Relic::CometCore => "Shots strike far harder past the far side, and never you.",
                 Relic::BoilerHeart => "When the tower throws you, you land like a slam.",
             },
         }

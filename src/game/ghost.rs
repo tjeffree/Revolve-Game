@@ -395,7 +395,8 @@ mod tests {
             let mut def = stage_def(d.stratum);
             d.bend(&mut def);
             let s = crate::game::stage::load(d.stratum, &def, d.seed, &|_| {});
-            let locks = s.course.props.iter().any(|p| p.kind == PropKind::Keyway);
+            let turn = |k: &PropKind| matches!(k, PropKind::Keyway { .. });
+            let locks = s.course.props.iter().any(|p| turn(&p.kind));
             if d.has(Twist::Seized) {
                 seized += 1;
                 assert!(!locks, "{} needs a turn it cannot have", date(day));

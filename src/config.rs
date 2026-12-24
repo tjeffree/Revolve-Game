@@ -118,6 +118,33 @@ pub struct RunSave {
     pub at_warden: bool,
     #[serde(default)]
     pub clock: f32,
+    /// 0 for a first climb, 1 for the Second Ascent, and so on.
+    #[serde(default)]
+    pub ascent: u32,
+    /// The whole climb so far, from the ground floor.
+    #[serde(default)]
+    pub tally: Tally,
+}
+
+/// What a climb has cost, over every stratum of it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Tally {
+    pub time: f32,
+    pub hits: u32,
+    pub slain: u32,
+    pub deaths: u32,
+}
+
+/// "Second Ascent" for 1, and so on.
+pub fn ascent_name(n: u32) -> String {
+    const NTH: [&str; 9] = [
+        "First", "Second", "Third", "Fourth", "Fifth", "Sixth", "Seventh", "Eighth", "Ninth",
+    ];
+    match NTH.get(n as usize) {
+        Some(nth) => format!("{nth} Ascent"),
+        None => format!("Ascent {}", n + 1),
+    }
 }
 
 impl RunSave {
@@ -129,6 +156,8 @@ impl RunSave {
             hull: None,
             at_warden: false,
             clock: 0.0,
+            ascent: 0,
+            tally: Tally::default(),
         }
     }
 }
@@ -153,6 +182,8 @@ pub struct Progress {
     pub daily: DailyScore,
     pub run: Option<RunSave>,
     pub ascended: bool,
+    /// Highest ascent that may be begun; 0 until the tower has been climbed.
+    pub ascent: u32,
     /// Moves the player has shown they know; never prompted for again.
     pub learned: Vec<Lesson>,
 }
@@ -160,6 +191,8 @@ pub struct Progress {
 impl Progress {
     fn sanitise(&mut self) {
         self.unlocked = self.unlocked.min(STAGE_COUNT - 1);
+        // Climbed to the top before there was a second ascent to begin.
+        self.ascent = self.ascent.max(self.ascended as u32);
         self.best_times.resize(STAGE_COUNT, None);
         self.best_seeds.resize(STAGE_COUNT, None);
         if self.run.as_ref().is_some_and(|r| r.stratum >= STAGE_COUNT) {
@@ -408,6 +441,7 @@ mod tests {
         let p = Store::at(&dir.0).load_progress();
         assert_eq!((p.unlocked, p.best_times[0]), (2, Some(75.9)));
         assert!(p.best_seeds.iter().all(|s| s.is_none()) && p.daily.day == 0);
+        assert_eq!(p.ascent, p.ascended as u32);
         let run = p.run.expect("the climb survives");
         assert_eq!((run.stratum, run.hull), (2, Some(3)));
         assert!(!run.at_warden && run.clock == 0.0);

@@ -147,7 +147,7 @@ impl Lesson {
                 Key(Action::TurnLeft),
                 Text("or"),
                 Key(Action::TurnRight),
-                Text("to turn the tower"),
+                Text("the way the golden arrows run"),
             ],
             Lesson::Window => vec![Key(Action::Dash), Text("Dash into the glowing glass")],
             Lesson::Pylons => vec![
@@ -191,7 +191,7 @@ impl Lesson {
                     && (-3.0..2.5).contains(&(p.home.y_max - body.y))
             }),
             Lesson::Heart => w.warden.as_ref().is_some_and(|k| k.is_awake()),
-            Lesson::Turn => prop(8.0, |k| *k == PropKind::Keyway),
+            Lesson::Turn => prop(8.0, |k| matches!(k, PropKind::Keyway { .. })),
             Lesson::Bell => prop(4.5, |k| matches!(k, PropKind::Bell { .. })),
             Lesson::Chains => prop(7.0, |k| matches!(k, PropKind::Chain { .. })),
             Lesson::Window => {

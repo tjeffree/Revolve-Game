@@ -51,6 +51,48 @@ pub fn cast(
             free.retain(|f| *f != i);
         }
     }
+    reinforce(def, &mut rng, profile, course, spawns);
+}
+
+/// Post `def.guards` more on empty ledges, spread over the climb. The upper
+/// strata need them: by then a hunter is quick, and well armed.
+fn reinforce(
+    def: &StageDef,
+    rng: &mut Rng,
+    profile: &TowerProfile,
+    course: &Course,
+    spawns: &mut Vec<EnemySpawn>,
+) {
+    let mut kinds: Vec<EnemyKind> = def.cast.iter().map(|c| c.0).filter(|k| k.walks()).collect();
+    kinds.push(EnemyKind::Halberdier);
+    let mut ledges: Vec<&Platform> = course
+        .platforms
+        .iter()
+        .filter(|p| p.kind == PlatformKind::Static && !p.terrace && p.rise() == 0.0)
+        .filter(|p| p.look == Look::Plain && p.home.y_max > def.height() * 0.12)
+        .filter(|p| p.home.half_theta * play_radius(profile, p.home.y_max) > 1.7)
+        .collect();
+    let mut left = def.guards;
+    while left > 0 && !ledges.is_empty() {
+        let p = ledges.swap_remove(rng.below(ledges.len()));
+        let (theta, y) = (p.home.theta, p.home.y_max);
+        let mut above = p.home;
+        (above.y_min, above.y_max) = (y, y + 2.0);
+        let crowded = spawns.iter().any(|s| {
+            let r = play_radius(profile, y);
+            (delta_theta(s.theta, theta) * r).hypot(s.y - y) < 6.0
+        });
+        if crowded || course.hazards.iter().any(|h| h.aabb.overlaps(&above)) {
+            continue;
+        }
+        spawns.push(EnemySpawn {
+            kind: kinds[rng.below(kinds.len())],
+            theta,
+            y,
+            asleep: None,
+        });
+        left -= 1;
+    }
 }
 
 /// Where `kind` would stand if it took over spawn `i`, if it could.
@@ -232,6 +274,7 @@ mod tests {
             };
             let mut plain = def.clone();
             plain.cast.clear();
+            plain.guards = 0;
             for seed in 0..6 {
                 let index = i % STAGE_COUNT;
                 let (a, b) = (expand(index, &def, seed), expand(index, &plain, seed));
@@ -246,7 +289,8 @@ mod tests {
                 assert_eq!(a.course.hazards.len(), b.course.hazards.len());
                 assert_eq!(a.course.props.len(), b.course.props.len());
                 let lies = a.spawns.iter().filter(|s| s.kind == EnemyKind::FalseEmber);
-                assert_eq!(a.spawns.len(), b.spawns.len() + lies.count());
+                let extra = a.spawns.len() - b.spawns.len() - lies.count();
+                assert!(extra <= def.guards as usize);
             }
         }
     }
@@ -261,23 +305,26 @@ mod tests {
         use crate::game::loadout::Loadout;
         use crate::game::stage::tech_through;
         use crate::game::world::{EventKind, World};
-        let climb = |i: usize, seed: u64, recast: bool| {
+        let climb = |i: usize, seed: u64, how: usize| {
             let mut def = stage_def(i);
-            if !recast {
+            def.ascend([0, 0, 2, 7][how]);
+            if how == 0 {
                 def.cast.clear();
+                def.guards = 0;
             }
             let s = expand(i, &def, seed);
             let (top, mut w) = (s.height, World::new(s, tech_through(i), Loadout::default()));
-            let (mut bot, mut hits, mut t) = (Autopilot::new(seed), 0, 0.0);
+            let (mut bot, mut hits, mut t) = (Autopilot::new(seed), [0, 0], 0.0);
             while w.player.body.y < top - 0.1 && t < 300.0 {
                 let a = bot.play(&w);
                 w.step(&a, SIM_DT);
                 t += SIM_DT;
-                hits += w
-                    .events
-                    .iter()
-                    .filter(|e| e.kind == EventKind::PlayerHurt)
-                    .count();
+                for (n, kind) in hits
+                    .iter_mut()
+                    .zip([EventKind::PlayerHurt, EventKind::Swallowed])
+                {
+                    *n += w.events.iter().filter(|e| e.kind == kind).count();
+                }
                 w.events.clear();
                 w.hull = w.max_hull;
             }
@@ -287,27 +334,44 @@ mod tests {
             let runs: Vec<_> = (0..STAGE_COUNT)
                 .map(|i| {
                     scope.spawn(move || {
-                        let mut sum = [(0, 0.0), (0, 0.0)];
-                        for seed in 0..4 {
-                            for (k, total) in sum.iter_mut().enumerate() {
-                                let (hits, t) = climb(i, seed, k == 1);
-                                *total = (total.0 + hits, total.1 + t);
+                        [0, 1, 2, 3].map(|how| {
+                            let (mut hits, mut time) = ([0, 0], 0.0);
+                            for seed in 0..4 {
+                                let (h, t) = climb(i, seed, how);
+                                hits = [hits[0] + h[0], hits[1] + h[1]];
+                                time += t;
                             }
-                        }
-                        sum
+                            let of = |n: usize| n as f32 / 4.0;
+                            let (hurt, sunk) = (of(hits[0]), of(hits[1]));
+                            format!("{hurt:4.1} hits {sunk:3.1} sunk {:3.0} s", time / 4.0)
+                        })
                     })
                 })
                 .collect();
+            println!("stratum: no classes | first ascent | third | eighth");
             for (i, r) in runs.into_iter().enumerate() {
-                let [(a, ta), (b, tb)] = r.join().unwrap();
-                let (a, b) = (a as f32 / 4.0, b as f32 / 4.0);
-                let (ta, tb) = (ta / 4.0, tb / 4.0);
-                println!(
-                    "stratum {}: {a:.1} hits in {ta:.0} s before, {b:.1} in {tb:.0} s after",
-                    i + 1
-                );
+                println!("{}: {}", i + 1, r.join().unwrap().join(" | "));
             }
         });
+    }
+
+    #[test]
+    fn a_later_ascent_is_the_same_tower_with_more_in_it() {
+        for i in 0..STAGE_COUNT {
+            let first = stage_def(i);
+            let mut later = first.clone();
+            later.ascend(2);
+            let (a, b) = (expand(i, &first, 3), expand(i, &later, 3));
+            let spots = |s: &crate::game::stage::Stage| -> Vec<_> {
+                let p = s.course.platforms.iter();
+                p.map(|p| (p.home.theta, p.home.y_max)).collect()
+            };
+            assert_eq!(spots(&a), spots(&b), "stratum {i} was laid out anew");
+            assert!(b.spawns.len() >= a.spawns.len());
+            assert!(b.tier > a.tier);
+            let hp = |s: &crate::game::stage::Stage| s.def.warden.as_ref().unwrap().hp;
+            assert!(hp(&b) > hp(&a) * 1.4);
+        }
     }
 
     #[test]

@@ -9,7 +9,9 @@ use crate::game::architecture::DEEPEST;
 use crate::game::physics::PLAY_OFFSET;
 use crate::game::stage::Stage;
 use crate::game::stage_view::{frame_at, world_at};
-use crate::game::warden::{BEAM_HEIGHT, Mood, RING_HEIGHT, Warden, WardenMove, WardenShape};
+use crate::game::warden::{
+    BEAM_HEIGHT, Mood, RING_HEIGHT, VENT_REACH, VENT_TIME, Warden, WardenMove, WardenShape,
+};
 use crate::math::cylindrical::{delta_theta, radial, wrap_theta};
 use crate::math::{lerp, smoothstep};
 use glam::{Mat4, Quat, Vec3};
@@ -651,7 +653,11 @@ fn arm(g: &mut Rig, w: &Warden, s: f32, time: f32, hot: Vec3, lights: &mut Vec<(
 
 fn heart(g: &mut Rig, w: &Warden, time: f32, lights: &mut Vec<(Vec3, f32, Vec3)>) {
     let theta = w.heart();
-    let live = if w.is_awake() { w.unfolded() } else { 0.15 };
+    let live = match (w.is_awake(), w.is_shut()) {
+        (true, true) => 0.10,
+        (true, false) => w.unfolded(),
+        _ => 0.15,
+    };
     let blood = Vec3::new(1.0, 0.16, 0.10);
     // Beats faster as it weakens.
     let rate = 1.1 + 0.5 * w.phase() as f32;
@@ -672,6 +678,32 @@ fn heart(g: &mut Rig, w: &Warden, time: f32, lights: &mut Vec<(Vec3, f32, Vec3)>
             let (p0, p1) = (p(t0, y(k)), p(t1, y(k + 1)));
             g.out.beam(RibbonKind::Chain, p0, p1, 0.12, c.extend(1.0));
         }
+    }
+    // Where it is about to vent: a red floor closing in, then steam.
+    if let Some((at, t)) = w.vent
+        && g.sees(at)
+    {
+        let k = (t / VENT_TIME).min(1.0);
+        let pos =
+            |x: f32, y: f32| world_at(&g.stage.profile, at + x / g.r, w.y + y, PLAY_OFFSET + 0.2);
+        let warn = blood * (0.5 + 2.2 * k);
+        for s in [-1.0, 1.0] {
+            let edge = pos(s * VENT_REACH, 0.05);
+            g.out.beam(
+                RibbonKind::Haze,
+                edge,
+                pos(s * VENT_REACH, 2.6),
+                0.5,
+                (warn * 0.6).extend(1.0),
+            );
+        }
+        g.out.beam(
+            RibbonKind::Beam,
+            pos(-VENT_REACH, 0.08),
+            pos(VENT_REACH, 0.08),
+            0.10 + 0.14 * k,
+            warn.extend(1.0),
+        );
     }
     if !g.sees(theta) {
         return;

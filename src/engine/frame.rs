@@ -208,6 +208,8 @@ pub struct FrameData {
     pub cam_theta: f32,
     pub cam_y: f32,
     pub cam_axis_dist: f32,
+    /// Extra metres above and below the camera to draw, for distant views.
+    pub reach: f32,
     pub tower_radius: f32,
     /// How far the tower has been turned against the sky, in radians.
     pub turn: f32,
@@ -233,6 +235,7 @@ impl Default for FrameData {
             cam_theta: 0.0,
             cam_y: 0.0,
             cam_axis_dist: 30.0,
+            reach: 0.0,
             tower_radius: 12.0,
             turn: 0.0,
             palette: Palette::default(),

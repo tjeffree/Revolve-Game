@@ -113,20 +113,20 @@ impl Enemy {
         // An imp is one blow on any stratum.
         let scale = match s.kind {
             EnemyKind::Imp => 1.0,
-            _ => 1.0 + 0.20 * stage as f32,
+            _ => 1.0 + 0.30 * stage as f32,
         };
         let (hp, half_w, height) = match s.kind {
             EnemyKind::Halberdier => (6.0, 0.55, 2.0),
             EnemyKind::Gargoyle => (4.0, 0.60, 1.2),
             EnemyKind::Turret => (5.0, 0.65, 1.5),
-            EnemyKind::Sootcloak => (4.0, 0.50, 1.6),
-            EnemyKind::Votary => (9.0, 0.72, 2.3),
-            EnemyKind::Binder => (5.0, 0.50, 2.2),
+            EnemyKind::Sootcloak => (6.0, 0.50, 1.6),
+            EnemyKind::Votary => (13.0, 0.72, 2.3),
+            EnemyKind::Binder => (8.0, 0.50, 2.2),
             EnemyKind::Imp => (1.5, 0.36, 0.8),
-            EnemyKind::HollowWalker => (8.0, 0.60, 2.2),
+            EnemyKind::HollowWalker => (11.0, 0.60, 2.2),
             EnemyKind::Archer => (4.0, 0.55, 1.6),
-            EnemyKind::Carillonneur => (5.0, 0.60, 1.7),
-            EnemyKind::FalseEmber => (3.0, 0.40, 0.9),
+            EnemyKind::Carillonneur => (8.0, 0.60, 1.7),
+            EnemyKind::FalseEmber => (5.0, 0.40, 0.9),
         };
         let r = play_radius(profile, s.y);
         // Guards patrol the ledge they were posted on.
@@ -170,7 +170,7 @@ impl Enemy {
             sweep_dir: 1.0,
             struck: (0, 0),
             clock: s.theta * 7.0,
-            haste: 1.0 - 0.05 * stage as f32,
+            haste: (1.0 - 0.05 * stage as f32).max(0.6),
             cooldown: 0.8,
             asleep: s.asleep,
             ledge,
@@ -281,6 +281,18 @@ impl Enemy {
             _ => false,
         };
         guarded && shot_vx * self.facing < 0.0
+    }
+
+    /// Share of a blade's bite that gets past a raised shield. `dir` is the
+    /// way the blow is travelling.
+    pub fn past_guard(&self, dir: f32) -> f32 {
+        let held = self.mood == Mood::Idle && dir * self.facing < 0.0;
+        match self.kind {
+            EnemyKind::Votary if held => 0.35,
+            // The first stratum's guards have yet to learn how to use theirs.
+            EnemyKind::Halberdier if held && self.craft.tier > 0 => 0.60,
+            _ => 1.0,
+        }
     }
 
     /// Apply damage. Returns true if this killed it.

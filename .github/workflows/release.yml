@@ -63,8 +63,10 @@ jobs:
           $dir = "Revolve"
           New-Item -ItemType Directory $dir | Out-Null
           Copy-Item target/release/revolve.exe, README.md $dir
-          # The fonts are built into the game, and their licence travels with it.
+          # Fonts and sounds are built into the game; their licences and credits
+          # travel with it.
           Copy-Item assets/fonts/OFL-*.txt $dir
+          Copy-Item assets/sound/CREDITS.md "$dir/SOUND-CREDITS.md"
           Compress-Archive $dir "revolve-$tag-windows-x64.zip"
           "tag=$tag" >> $env:GITHUB_OUTPUT
       - name: Check that it starts

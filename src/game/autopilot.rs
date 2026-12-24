@@ -474,7 +474,7 @@ fn modes_from(player: &Player, course: &Course, r: f32, tech: &TechSet) -> Vec<M
     let sign = course
         .props
         .iter()
-        .any(|q| q.kind == PropKind::Keyway && near(q.theta, q.y));
+        .any(|q| matches!(q.kind, PropKind::Keyway { .. }) && near(q.theta, q.y));
     if on_ledge && sign && player.torque > 14.0 {
         modes.push(Mode::Turn);
     }
@@ -677,7 +677,8 @@ fn duel(w: &World, k: &Warden) -> Intent {
     // Get out from under anything that is about to land.
     let falling = k.drops.iter().map(|d| w.arc_to(d.theta));
     let fist = matches!(k.mood, WardenMood::Tell(WardenMove::Slam)).then(|| w.arc_to(k.mark));
-    let over = falling.chain(fist).find(|x| x.abs() < 2.4);
+    let vent = k.vent.map(|v| w.arc_to(v.0) * 0.75);
+    let over = falling.chain(fist).chain(vent).find(|x| x.abs() < 2.4);
     if let Some(x) = over {
         i.x = if x.abs() < 0.3 {
             heart.signum()

@@ -23,9 +23,9 @@
     ),
     decor: (ribs: 16, rib_metal: true, cornice_every: 10.0, window: Glass, window_density: 0.50, pipes: 9, brass: true),
     mooring: GearShaft,
-    cast: [(Carillonneur, 0.3), (Votary, 0.4), (Sootcloak, 0.3), (Binder, 0.35), (FalseEmber, 0.2)],
+    cast: [(Carillonneur, 0.35), (Votary, 0.6), (Sootcloak, 0.6), (Binder, 0.5), (FalseEmber, 0.2)], guards: 4,
     warden: (
-        name: "The Engine Warden", shape: Engine, hp: 115.0, pace: 1.02, turn: 0.46,
+        name: "The Engine Warden", shape: Engine, hp: 240.0, pace: 1.02, turn: 0.46,
         moves: [(Charge, 2.4), (Slam, 1.8), (Volley, 1.6), (Rubble, 1.2)],
     ),
     masonry: (
@@ -48,7 +48,7 @@
         (theta_anchor: 5.4, distance_factor: 0.65, silhouette: LeaningSpire, emissive_color: (0.5, 0.70, 0.90)),
     ],
     profile: [(0.0, 19.0), (22.0, 24.0), (46.0, 28.0), (70.0, 28.0), (90.0, 18.0), (110.0, 14.0)],
-    rising: (delay: 13.0, speed: 0.78, max_lag: 25.0),
+    rising: (delay: 12.0, speed: 0.90, max_lag: 23.0),
     sections: [
         // Pylons to swing from, a drawbridge for the impatient, a great wheel
         // and a gantry crane.

@@ -21,8 +21,13 @@ const ACTIVE: (f32, f32) = (0.10, 0.62);
 /// A swing may be cancelled into the next one after this fraction.
 const CHAIN_AT: f32 = 0.62;
 const DASH_KILL_WINDOW: f32 = 0.60;
-const SLAM_RADIUS: f32 = 2.7;
-const SLAM_DAMAGE: f32 = 3.0;
+const SLAM_RADIUS: f32 = 3.2;
+const SLAM_DAMAGE: f32 = 5.0;
+/// Seconds a slam leaves whatever survives it reeling, shields and all.
+const SLAM_DAZE: f32 = 0.7;
+/// How much harder a shot strikes once it is past the far side of the tower,
+/// and with the Comet Core.
+const FAR_SIDE: (f32, f32) = (1.5, 2.5);
 /// Half-width of the Heavy Ballast shockwave: 30 degrees in total.
 const BALLAST_ARC: f32 = 15.0 * std::f32::consts::PI / 180.0;
 const THORNS: f32 = 3.0;
@@ -298,7 +303,17 @@ impl World {
             self.enemies[*n].burn = self.enemies[*n].burn.max(st.burn);
             let last = s.combo == 2 && s.aim == Aim::Forward;
             let bonus = if last { 1.35 } else { 1.0 };
-            self.wound(*n, st.damage * bonus, s.facing * st.knock * bonus);
+            // A shield turns most of a blow that meets it head on.
+            let past = match s.aim {
+                Aim::Forward => self.enemies[*n].past_guard(s.facing),
+                _ => 1.0,
+            };
+            if past < 1.0 {
+                let b = &self.enemies[*n].body;
+                let at = (b.theta, b.centre_y());
+                self.at(EventKind::Blocked, at.0, at.1);
+            }
+            self.wound(*n, st.damage * bonus * past, s.facing * st.knock * bonus);
         }
         let duel = self.strike_warden(&area, s.id, due, st.damage);
         if !landed.is_empty() || duel {
@@ -476,6 +491,9 @@ impl World {
         self.hitstop = self.hitstop.max(if hit.is_empty() { 0.03 } else { 0.09 });
         for (n, side) in hit {
             self.wound(n, SLAM_DAMAGE, side * 8.0);
+            if self.enemies[n].hp > 0.0 {
+                self.enemies[n].daze(SLAM_DAZE);
+            }
         }
         self.hit_course(&area, self.player.facing);
         self.blow_smoke(b.theta, b.y);
@@ -615,11 +633,15 @@ impl World {
                     // Dashing through a bolt leaves it flying.
                     if self.player.iframes == 0.0 {
                         s.life = 0.0;
-                        self.blame = Some(match (s.friendly, s.orbits) {
+                        let by = match (s.friendly, s.orbits) {
                             (true, _) => Harm::OwnShot,
                             (_, true) => Harm::LongShot,
                             _ => Harm::Bolt,
-                        });
+                        };
+                        // Where it came from: a few metres back along its path.
+                        let back = 2.5 / s.vx.hypot(s.vy).max(1.0);
+                        self.blame = Some(by);
+                        self.blame_at = (s.theta - s.vx * back / r, s.y - s.vy * back);
                         self.hurt(1, s.vx.signum() * 6.0, 7.0);
                     }
                 }
@@ -639,6 +661,15 @@ impl World {
             && (delta_theta(s.theta, self.player.body.theta) * r).abs() < 0.8
     }
 
+    /// Shots gather force on the long way round.
+    fn far_side(&self, s: &Shot) -> f32 {
+        match (s.is_returning(), self.loadout.has(Relic::CometCore)) {
+            (false, _) => 1.0,
+            (true, false) => FAR_SIDE.0,
+            (true, true) => FAR_SIDE.1,
+        }
+    }
+
     fn shot_vs_enemies(&mut self, s: &mut Shot, b: &CylAabb) {
         for n in 0..self.enemies.len() {
             let e = &self.enemies[n];
@@ -651,8 +682,7 @@ impl World {
                 self.at(EventKind::Blocked, s.theta, s.y);
                 return;
             }
-            let comet = s.is_returning() && self.loadout.has(Relic::CometCore);
-            let damage = s.damage * if comet { 2.0 } else { 1.0 };
+            let damage = s.damage * self.far_side(s);
             self.wound(n, damage, s.vx.signum() * 2.5);
             self.hitstop = self.hitstop.max(0.02);
             if !s.pierce {
@@ -694,8 +724,7 @@ impl World {
             return false;
         }
         self.fight.next_id += 1;
-        let comet = s.is_returning() && self.loadout.has(Relic::CometCore);
-        let damage = s.damage * if comet { 2.0 } else { 1.0 };
+        let damage = s.damage * self.far_side(s);
         let hit = self.strike_warden(b, self.fight.next_id, 1, damage);
         if hit {
             s.hit.push(WARDEN);
@@ -716,6 +745,7 @@ impl World {
         let hit = k.hits(&me, r, dt);
         if let Some(side) = hit {
             self.blame = Some(Harm::Warden);
+            self.blame_at = (wrap_theta(b.theta - side * 1.6 / r), b.y + 0.4);
             self.hurt(1, side * 7.0, 8.0);
         }
         self.warden_deeds(deeds);
@@ -726,7 +756,7 @@ impl World {
         let (theta, y, r) = (k.theta, k.y, play_radius(&self.stage.profile, k.y));
         for d in deeds {
             let at = match d {
-                Deed::Impact(t) | Deed::Summon(t) => t,
+                Deed::Impact(t) | Deed::Summon(t) | Deed::Recoil(t) | Deed::Vent(t) => t,
                 _ => theta,
             };
             self.at(EventKind::Warden(d), at, y);
@@ -750,7 +780,7 @@ impl World {
                             asleep: None,
                         };
                         let (course, profile) = (&self.stage.course, &self.stage.profile);
-                        let e = Enemy::spawn(&spawn, self.stage.index, course, profile);
+                        let e = Enemy::spawn(&spawn, self.stage.tier, course, profile);
                         self.enemies.push(e);
                     }
                 }
@@ -803,6 +833,7 @@ impl World {
             if self.enemies[n].hits(&player, &self.stage.profile) {
                 let side = delta_theta(theta, player.theta).signum();
                 self.blame = Some(Harm::Foe(kind));
+                self.blame_at = (theta, y);
                 let struck = self.hurt(1, side * 8.0, 7.5);
                 if struck && self.enemies[n].is_melee() && self.loadout.has(Relic::ThornedPauldrons)
                 {
@@ -845,7 +876,11 @@ impl World {
             }
             let dashed = self.player.is_dashing() || self.player.since_dash < DASH_KILL_WINDOW;
             // There is no end to imps, so they must not be worth farming.
-            let dashed = dashed && e.craft.master.is_none();
+            let bound = e.craft.master.is_some();
+            if !bound {
+                self.fight.ammo = (self.fight.ammo + 1.0).min(self.loadout.max_ammo());
+            }
+            let dashed = dashed && !bound;
             if dashed && self.loadout.has(Relic::VampiricOil) && self.hull < self.max_hull {
                 self.hull += 1;
                 self.emit(EventKind::Healed);
@@ -1142,7 +1177,7 @@ mod tests {
         );
         assert!(w.fight.ammo < ammo - 0.9);
         run(&mut w, 0.5, IDLE);
-        assert_eq!(w.enemies[0].hp, hp - 2.0);
+        assert_eq!(w.enemies[0].hp, hp - 3.0);
         assert!(w.shots.is_empty());
     }
 
@@ -1402,6 +1437,9 @@ mod tests {
         };
         let mut w = arena(0, l, &foes);
         // The first dies in passing, which moves the others down the list.
+        for e in &mut w.enemies {
+            (e.hp, e.max_hp) = (20.0, 20.0);
+        }
         w.enemies[0].hp = 0.5;
         w.player.facing = 1.0;
         w.step(

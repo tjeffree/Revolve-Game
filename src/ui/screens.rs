@@ -1,6 +1,6 @@
 //! Title, strata select, pause, death and clear screens.
 
-use crate::config::Progress;
+use crate::config::{Progress, Tally, ascent_name};
 use crate::engine::audio::Cue;
 use crate::engine::ui::{Align, FontId, Rect, Rgba, UiBatch};
 use crate::ui::lessons::{self, KeyCap, Move};
@@ -22,6 +22,8 @@ pub enum Choice {
     Daily,
     /// Give up a place at the Warden and climb the stratum again.
     FromFoot,
+    /// Climb from the ground floor against everything the tower has left.
+    Ascend,
     Settings,
     Resume,
     Restart,
@@ -147,7 +149,8 @@ pub fn main_menu(
     );
     ui.line(136.0, 380.0, 700.0, 380.0, 1.5, GOLD.alpha(0.45));
 
-    let items = [
+    let again = ascent_name(p.ascent);
+    let mut items = vec![
         ("Continue", Choice::Continue, p.run.is_some()),
         ("New Climb", Choice::NewClimb, true),
         ("Strata Select", Choice::OpenStrata, true),
@@ -155,7 +158,17 @@ pub fn main_menu(
         ("Settings", Choice::Settings, true),
         ("Quit", Choice::Quit, true),
     ];
-    let out = list(ui, m, input, dt, &items, (150.0, 470.0), 40.0, false);
+    if p.ascent > 0 {
+        // Below the rest of the game, above the housekeeping.
+        items.insert(4, (again.as_str(), Choice::Ascend, true));
+    }
+    let y = if p.ascent > 0 { 455.0 } else { 470.0 };
+    let out = list(ui, m, input, dt, &items, (150.0, y), 40.0, false);
+    if p.ascent > 0 && m.focus == 4 {
+        let s = "The same tower, with everything it has left.";
+        let c = CYAN.alpha(0.85);
+        ui.text(FontId::Body, 25.0, 0.5, 150.0, 940.0, Align::Left, c, s);
+    }
     if m.focus == 3 {
         let best = daily.best.map_or("Not climbed yet".to_string(), |t| {
             format!("Best {}", clock(t))
@@ -462,6 +475,10 @@ pub struct Summary {
     pub last_stratum: bool,
     /// Fell to a Warden, and may face it again directly.
     pub at_warden: bool,
+    /// What dealt the last blow.
+    pub felled: Option<&'static str>,
+    /// The whole climb, once it reaches the top, and which ascent it was.
+    pub whole: Option<(Tally, u32)>,
     /// Time of the ghost that was raced.
     pub ghost: Option<f32>,
     /// What starting again is called, away from the climb proper.
@@ -565,7 +582,10 @@ pub fn death(
         c,
         "HULL BREACHED",
     );
-    let line = format!("{} keeps what it catches.", s.stratum);
+    let line = match s.felled {
+        Some(by) => format!("Felled by {by}. {} keeps what it catches.", s.stratum),
+        None => format!("{} keeps what it catches.", s.stratum),
+    };
     ui.text(
         FontId::Body,
         26.0,
@@ -636,6 +656,129 @@ pub fn clear(
     out
 }
 
+/// When each line of the ending comes up, and when the last page does.
+const LINES: [(f32, &str); 3] = [
+    (1.4, "The crown is lighter than it looked from below."),
+    (
+        6.6,
+        "Far beneath you, for the first time anyone remembers, the slag is going down.",
+    ),
+    (
+        12.2,
+        "The bells have stopped arguing. One by one, the lamps on the other towers answer.",
+    ),
+];
+const LINE_TIME: f32 = 4.8;
+pub const LAST_PAGE: f32 = 17.8;
+
+/// The top of the tower, `t` seconds after the last gate opened. Any press
+/// goes straight to the last page.
+pub fn ending(
+    ui: &mut UiBatch,
+    m: &mut Menu,
+    input: &UiInput,
+    s: &Summary,
+    t: &mut f32,
+    dt: f32,
+) -> Option<Choice> {
+    *t += dt;
+    let cx = ui.width * 0.5;
+    if *t < LAST_PAGE {
+        if (input.confirm || input.back || input.clicked) && *t > 1.0 {
+            *t = LAST_PAGE;
+            m.open(0);
+        }
+        for (at, line) in LINES {
+            let age = *t - at;
+            if !(0.0..LINE_TIME).contains(&age) {
+                continue;
+            }
+            let e = (age / 0.9).min((LINE_TIME - age) / 0.9).min(1.0);
+            ui.glow(
+                Rect::new(cx - 1000.0, 760.0, 2000.0, 260.0),
+                INK.alpha(0.85 * e),
+            );
+            let c = PALE_GOLD.alpha(e);
+            ui.text_shadow(FontId::Title, 34.0, 1.5, cx, 900.0, Align::Center, c, line);
+        }
+        if *t >= LAST_PAGE {
+            m.open(0);
+        }
+        return None;
+    }
+    let e = ((*t - LAST_PAGE) / 1.4).min(1.0);
+    ui.rect(Rect::new(0.0, 0.0, ui.width, 1080.0), INK.alpha(0.40 * e));
+    ui.glow(
+        Rect::new(cx - 900.0, -120.0, 1800.0, 1320.0),
+        INK.alpha(0.85 * e),
+    );
+    wordmark(ui, cx - 388.0, 300.0, 138.0, *t, e);
+    let (all, n) = s.whole.unwrap_or_default();
+    let line = match n {
+        0 => "THE TOWER HAS BEEN CLIMBED".to_string(),
+        n => format!("{} COMPLETE", ascent_name(n).to_uppercase()),
+    };
+    ui.text(
+        FontId::Body,
+        27.0,
+        6.0,
+        cx,
+        366.0,
+        Align::Center,
+        TEXT.alpha(e),
+        &line,
+    );
+    rule(ui, cx, 404.0, 340.0, e);
+    let rows = [
+        ("Whole Climb", clock(all.time)),
+        ("Blows Taken", all.hits.to_string()),
+        ("Automatons Slain", all.slain.to_string()),
+        ("Deaths", all.deaths.to_string()),
+    ];
+    for (i, (k, v)) in rows.iter().enumerate() {
+        let y = 462.0 + 46.0 * i as f32;
+        for (x, align, c, s) in [
+            (cx - 280.0, Align::Left, MUTED, *k),
+            (cx + 280.0, Align::Right, PALE_GOLD, v.as_str()),
+        ] {
+            ui.text(FontId::Body, 29.0, 1.0, x, y, align, c.alpha(e), s);
+        }
+    }
+    if !s.relics.is_empty() {
+        let list = s.relics.join("   ");
+        for (i, l) in ui
+            .wrap(FontId::Body, 23.0, 900.0, &list)
+            .iter()
+            .take(2)
+            .enumerate()
+        {
+            let (y, c) = (664.0 + 30.0 * i as f32, MUTED.alpha(e));
+            ui.text(FontId::Body, 23.0, 0.5, cx, y, Align::Center, c, l);
+        }
+    }
+    let next = format!("Begin the {}", ascent_name(n + 1));
+    let items = [
+        (next.as_str(), Choice::Ascend, true),
+        ("Return to Title", Choice::Title, true),
+    ];
+    let out = list(ui, m, input, dt, &items, (cx, 800.0), 40.0, true);
+    if m.focus == 0 {
+        let s = "The same tower, with everything it has left. Your relics stay behind.";
+        ui.text(
+            FontId::Body,
+            24.0,
+            0.5,
+            cx,
+            950.0,
+            Align::Center,
+            CYAN.alpha(0.8 * e),
+            s,
+        );
+    }
+    hints(ui, input, &MENU_HINTS);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -681,6 +824,36 @@ mod tests {
             // With a run saved, focus starts on Continue.
             assert_eq!(drive(&p, i), Some(want));
         }
+        // Once the tower has been climbed there is more to do.
+        p.ascent = 1;
+        assert_eq!(drive(&p, 4), Some(Choice::Ascend));
+        assert_eq!(drive(&p, 5), Some(Choice::Settings));
+    }
+
+    #[test]
+    fn the_ending_can_be_hurried_but_not_missed() {
+        let (mut ui, mut m) = (UiBatch::default(), Menu::default());
+        let s = Summary {
+            whole: Some((Tally::default(), 0)),
+            relics: vec!["Stormglass".into()],
+            ..Default::default()
+        };
+        let mut t = 0.0;
+        let mut frame = |t: &mut f32, i: &UiInput| {
+            ui.begin(1920, 1080);
+            ending(&mut ui, &mut m, i, &s, t, 0.1)
+        };
+        // A press as the gate opens does not throw it all away.
+        assert_eq!(frame(&mut t, &confirm()), None);
+        assert!(t < 1.0);
+        while t < 3.0 {
+            assert_eq!(frame(&mut t, &UiInput::default()), None);
+        }
+        assert_eq!(frame(&mut t, &confirm()), None, "only skips the lines");
+        for _ in 0..12 {
+            frame(&mut t, &UiInput::default());
+        }
+        assert_eq!(frame(&mut t, &confirm()), Some(Choice::Ascend));
     }
 
     #[test]

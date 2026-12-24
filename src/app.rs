@@ -3,9 +3,9 @@
 //! [`FrameData`] and a UI batch. It never touches the GPU or the OS window;
 //! anything it needs from them is queued as a [`HostCmd`].
 
-use crate::config::{DailyScore, Display, Progress, RunSave, Settings, Store};
+use crate::config::{DailyScore, Display, Progress, RunSave, Settings, Store, Tally, ascent_name};
 use crate::diary::Diary;
-use crate::engine::audio::{AudioEngine, Cue};
+use crate::engine::audio::{AudioEngine, Cue, Mood};
 use crate::engine::frame::FrameData;
 use crate::engine::input::{Action, Input};
 use crate::engine::renderer::StageGeometry;
@@ -140,8 +140,8 @@ impl Session {
 
 /// How long the gap to a ghost stays on screen.
 const GAP_SHOWN: f32 = 2.6;
-/// Root note of each stratum's score, in Hz.
-const ROOTS: [f32; STAGE_COUNT] = [55.0, 49.0, 58.27, 51.91, 46.25, 43.65];
+/// Key of each stratum's score, as a MIDI note.
+const KEYS: [i32; STAGE_COUNT] = [33, 31, 34, 32, 30, 29];
 
 pub struct App {
     options: Options,
@@ -191,6 +191,8 @@ pub struct App {
     daily: Daily,
     /// Notes and pictures of this session, if it is a playtest.
     pub diary: Option<Diary>,
+    /// Seconds since the last gate of all opened.
+    epilogue: f32,
     lore_turn: u64,
     pub commands: Vec<HostCmd>,
 }
@@ -256,6 +258,7 @@ impl App {
             marked: 0.0,
             daily: Daily::on(options.day.unwrap_or_else(ghost::today)),
             diary: None,
+            epilogue: 0.0,
             lore_turn: 0,
             commands: Vec::new(),
             progress,
@@ -351,7 +354,16 @@ impl App {
     /// The stage file behind a load, with the day's twists if it is a daily.
     fn def_for(&self, stratum: usize, goal: Goal) -> stage::StageDef {
         match goal {
-            Goal::Play(Venture::Sister) => stage::tower_def(stratum),
+            Goal::Play(Venture::Sister) => {
+                let mut d = stage::tower_def(stratum);
+                d.ascend(self.ascent());
+                d
+            }
+            Goal::Play(Venture::Climb) => {
+                let mut d = stage::stage_def(stratum);
+                d.ascend(self.ascent());
+                d
+            }
             Goal::Play(Venture::Daily(_)) => {
                 let mut d = stage::stage_def(stratum);
                 self.daily.bend(&mut d);
@@ -359,6 +371,11 @@ impl App {
             }
             _ => stage::stage_def(stratum),
         }
+    }
+
+    /// Which ascent the saved climb is.
+    fn ascent(&self) -> u32 {
+        self.progress.run.as_ref().map_or(0, |r| r.ascent)
     }
 
     /// The ghost kept under `name`, from memory or disk.
@@ -498,7 +515,7 @@ impl App {
             scene.board(Ride::home(d, (b.theta, b.y), radius));
         }
         self.hud = Hud::new(&world);
-        self.audio.music(ROOTS[index], 0.15);
+        self.audio.music(KEYS[index], 0.15, Mood::Climb);
         self.clock.reset();
         self.outcome_timer = 0.0;
         match goal {
@@ -535,6 +552,10 @@ impl App {
                     }
                     (Venture::Race, _) => "Race your own ghost".into(),
                     (_, Some(k)) if resumed => format!("{} is waiting", k.def.name),
+                    (Venture::Climb, _) if self.ascent() > 0 => {
+                        let to = metres(def.altitude.1);
+                        format!("{}  -  climb to {to}", ascent_name(self.ascent()))
+                    }
                     _ => format!("Climb to {}", metres(def.altitude.1)),
                 };
                 self.hud.toast(title, line);
@@ -604,13 +625,13 @@ impl App {
         if self.venture != Venture::Climb || self.bot.is_some() {
             return;
         }
+        let old = self.progress.run.take();
         self.progress.run = Some(RunSave {
-            stratum: self.current.0,
-            seed: self.current.1,
             loadout: w.loadout.clone(),
             hull: Some(w.hull.max(3).min(w.max_hull)),
             at_warden: true,
             clock: w.time,
+            ..old.unwrap_or_else(|| RunSave::fresh(self.current.0, self.current.1))
         });
         self.store.save_progress(&self.progress);
     }
@@ -663,7 +684,7 @@ impl App {
         (self.parked, self.prize) = (None, None);
         self.venture = Venture::Climb;
         self.daily = Daily::on(self.options.day.unwrap_or_else(ghost::today));
-        self.audio.music(ROOTS[self.current.0], 0.12);
+        self.audio.music(KEYS[self.current.0], 0.12, Mood::Climb);
     }
 
     fn begin_climb(&mut self, run: RunSave) {
@@ -719,8 +740,16 @@ impl App {
                 let mut run = RunSave::fresh(stratum, seed);
                 if let Some(old) = &self.progress.run {
                     run.loadout = old.loadout.clone();
+                    (run.ascent, run.tally) = (old.ascent, old.tally);
                 }
                 self.begin_climb(run);
+            }
+            Choice::Ascend => {
+                let ascent = self.progress.ascent.max(1);
+                self.begin_climb(RunSave {
+                    ascent,
+                    ..RunSave::fresh(0, self.fresh_seed())
+                });
             }
             // The saved run always describes the foot of the next stratum to
             // play, or the Warden at its head, so continuing, ascending and
@@ -957,6 +986,19 @@ impl App {
 
     fn overlay(&mut self, dt: f32, aspect: f32) -> FrameData {
         let state = self.state();
+        if state == GameState::StratumClear
+            && self.summary.whole.is_some()
+            && let Some(s) = &mut self.session
+        {
+            let frame = s.scene.epilogue(&s.world, self.epilogue, dt, aspect);
+            self.audio.music(KEYS[STAGE_COUNT - 1], 0.3, Mood::Dawn);
+            let input = self.menu_input();
+            let (ui, m, t) = (&mut self.ui, &mut self.menu, &mut self.epilogue);
+            if let Some(c) = screens::ending(ui, m, &input, &self.summary, t, dt) {
+                self.choose(c);
+            }
+            return frame;
+        }
         let grey = match state {
             GameState::Death => 0.75,
             GameState::Paused => 0.45,
@@ -1122,6 +1164,9 @@ impl App {
         if let Some(d) = &mut self.diary {
             d.events(&s.world, &events);
         }
+        if events.iter().any(|e| e.kind == EventKind::PlayerHurt) {
+            self.hud.sting = s.world.blame.map(|b| (b.name(), 2.2));
+        }
         let reached = events
             .iter()
             .any(|e| e.kind == EventKind::Warden(Deed::Wake));
@@ -1152,8 +1197,12 @@ impl App {
         let w = &s.world;
         let near = (1.0 - (w.player.body.y - w.rising_y) / 24.0).clamp(0.0, 1.0);
         let high = w.player.body.y / w.stage.height;
-        self.audio
-            .music(ROOTS[w.stage.index], 0.2 + 0.45 * near + 0.35 * high);
+        let fight = w.warden.as_ref().is_some_and(|k| k.is_awake());
+        let (tension, mood) = match fight {
+            true => (0.9, Mood::Fight),
+            false => (0.15 + 0.45 * near + 0.35 * high, Mood::Climb),
+        };
+        self.audio.music(KEYS[w.stage.index], tension, mood);
 
         if let Some(o) = w.outcome {
             self.outcome_timer += dt;
@@ -1265,6 +1314,8 @@ impl App {
             new_best: false,
             last_stratum: index + 1 == STAGE_COUNT,
             at_warden: resumable && outcome == Outcome::Died,
+            felled: w.blame.map(|b| b.name()),
+            whole: None,
             ghost: self.rival.as_ref().map(|g| g.time),
             again: match self.venture {
                 Venture::Climb | Venture::Sister => None,
@@ -1273,20 +1324,43 @@ impl App {
             },
         };
         let time = w.time;
+        let ascent = self.ascent();
+        let mut all = self
+            .progress
+            .run
+            .as_ref()
+            .map_or(Tally::default(), |r| r.tally);
+        all.hits += w.hits;
+        all.slain += w.slain;
         let state = match outcome {
-            Outcome::Died => GameState::Death,
+            Outcome::Died => {
+                if self.venture == Venture::Climb
+                    && let Some(run) = &mut self.progress.run
+                {
+                    all.deaths += 1;
+                    run.tally = all;
+                    self.store.save_progress(&self.progress);
+                }
+                GameState::Death
+            }
             Outcome::Cleared => {
                 if self.venture == Venture::Climb {
-                    self.progress.run = (index + 1 < STAGE_COUNT).then_some(RunSave {
-                        stratum: index + 1,
-                        seed: self.current.1,
+                    all.time += time;
+                    let run = RunSave {
                         loadout: w.loadout.clone(),
                         // The gate patches two plates, and never sends you up
                         // in ruins.
                         hull: Some((w.hull + 2).max(3).min(w.max_hull)),
-                        at_warden: false,
-                        clock: 0.0,
-                    });
+                        ascent,
+                        tally: all,
+                        ..RunSave::fresh(index + 1, self.current.1)
+                    };
+                    self.progress.run = (index + 1 < STAGE_COUNT).then_some(run);
+                    if index + 1 == STAGE_COUNT {
+                        self.summary.whole = Some((all, ascent));
+                        self.progress.ascent = self.progress.ascent.max(ascent + 1);
+                        self.epilogue = 0.0;
+                    }
                 }
                 self.summary.new_best = self.record(index, time);
                 self.store.save_progress(&self.progress);
@@ -1297,6 +1371,14 @@ impl App {
             self.menu.open(0);
             self.outcome_timer = 0.0;
             self.input.clear_presses();
+        }
+    }
+
+    /// Which ascent the climb just finished was, whether or not it goes on.
+    fn summary_ascent(&self) -> u32 {
+        match &self.summary.whole {
+            Some((_, n)) => *n,
+            None => self.ascent(),
         }
     }
 
@@ -1313,6 +1395,10 @@ impl App {
                 }
             }
             return best;
+        }
+        // Times are for the tower as it first stood.
+        if self.venture == Venture::Climb && self.summary_ascent() > 0 {
+            return false;
         }
         let best = self.progress.record_clear(index, time);
         if best {
@@ -1375,6 +1461,8 @@ fn sound(audio: &mut AudioEngine, w: &World, e: &Event) {
         EventKind::Lightning => (Cue::Burst, 1.0),
         EventKind::Warden(d) => match d {
             Deed::Wake | Deed::Roar => (Cue::Roar, 1.0),
+            Deed::Recoil(_) => (Cue::Block, 1.0),
+            Deed::Vent(_) => (Cue::Burst, 0.9),
             Deed::Tell(_) => (Cue::Telegraph, 1.0),
             Deed::Impact(_) => (Cue::Slam, 0.9),
             Deed::BeamOn | Deed::Bolt(_) => (Cue::EnemyShoot, 1.0),
@@ -1440,6 +1528,8 @@ pub enum Shot {
     Arrive,
     /// In the sister tower itself.
     Tower,
+    /// The very top, and what comes after.
+    Ending,
     Daily,
 }
 
@@ -1491,7 +1581,13 @@ impl App {
             | Shot::Mooring
             | Shot::Ride
             | Shot::Arrive
+            | Shot::Ending
             | Shot::Tower => {
+                let stratum = if shot == Shot::Ending {
+                    STAGE_COUNT - 1
+                } else {
+                    stratum
+                };
                 let seed = self.fresh_seed();
                 self.begin_climb(RunSave::fresh(stratum, seed));
                 self.settle(GameState::Playing);
@@ -1530,6 +1626,15 @@ impl App {
                     Shot::Pause => {
                         run(self, 60);
                         self.pause();
+                    }
+                    Shot::Ending => {
+                        if let Some(s) = &mut self.session {
+                            s.world.start_at_warden();
+                            s.world.enemies.clear();
+                            s.world.warden = None;
+                            s.world.outcome = Some(Outcome::Cleared);
+                        }
+                        self.settle(GameState::StratumClear);
                     }
                     Shot::Death | Shot::Clear => {
                         run(self, 120);
@@ -1597,7 +1702,7 @@ impl App {
                 asleep: (*kind == EnemyKind::FalseEmber).then_some(LURE),
             };
             let (course, profile) = (&w.stage.course, &w.stage.profile);
-            let e = Enemy::spawn(&spawn, w.stage.index, course, profile);
+            let e = Enemy::spawn(&spawn, w.stage.tier, course, profile);
             w.enemies.push(e);
         }
     }
@@ -1967,6 +2072,63 @@ mod tests {
         r.frames(3);
         r.until(GameState::Playing);
         assert!(r.world_mut().player.body.y < 1.0);
+    }
+
+    #[test]
+    fn the_top_leads_to_an_ending_and_a_harder_climb() {
+        let mut r = Rig::new();
+        let last = STAGE_COUNT - 1;
+        let mut run = RunSave::fresh(last, 5);
+        run.tally = Tally {
+            time: 600.0,
+            hits: 7,
+            slain: 40,
+            deaths: 0,
+        };
+        r.0.begin_climb(run);
+        r.until(GameState::Playing);
+        let first = r.world_mut().stage.def.warden.as_ref().unwrap().hp;
+        // One fall on the way counts, and does not lose what came before.
+        r.world_mut().hurt(99, 0.0, 0.0);
+        r.until(GameState::Death);
+        r.tap(KeyCode::Enter);
+        r.until(GameState::Playing);
+        r.world_mut().hits = 2;
+        r.finish_climb(60.0);
+        let (all, n) = r.0.summary.whole.expect("the end of the whole climb");
+        assert_eq!((all.time, all.hits, all.deaths, n), (660.0, 10, 1, 0));
+        assert!(r.0.summary.new_best && r.0.progress.ascent == 1);
+        // Hurried through the lines, then on to the next ascent.
+        r.frames(90);
+        r.tap(KeyCode::Enter);
+        assert_eq!(r.0.state(), GameState::StratumClear);
+        r.frames(60);
+        r.tap(KeyCode::Enter);
+        r.frames(3);
+        r.until(GameState::Playing);
+        let run = r.0.progress.run.clone().unwrap();
+        assert_eq!((run.stratum, run.ascent), (0, 1));
+        assert_eq!(run.tally, Tally::default());
+        assert!(r.world_mut().stage.tier > 0);
+        // It stays harder all the way up, and sets no times against the first.
+        let best = r.0.progress.best_times.clone();
+        r.finish_climb(1.0);
+        assert!(!r.0.summary.new_best);
+        assert_eq!(r.0.progress.best_times, best);
+        let mut run = r.0.progress.run.clone().unwrap();
+        assert_eq!((run.stratum, run.ascent, run.tally.time), (1, 1, 1.0));
+        run.stratum = last;
+        r.0.begin_climb(run);
+        r.frames(3);
+        r.until(GameState::Playing);
+        assert!(r.world_mut().stage.def.warden.as_ref().unwrap().hp > first * 1.2);
+        r.finish_climb(1.0);
+        assert_eq!(r.0.progress.ascent, 2);
+        // A new climb is the first ascent again.
+        r.0.choose(Choice::NewClimb);
+        r.frames(3);
+        r.until(GameState::Playing);
+        assert_eq!(r.0.ascent(), 0);
     }
 
     #[test]

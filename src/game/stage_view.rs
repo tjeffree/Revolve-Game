@@ -13,6 +13,7 @@ use crate::game::architecture::{DEEPEST, Site, Wreckage, build_tower};
 use crate::game::feature_view::{self, FeatureMeshes};
 use crate::game::physics::{PLAY_OFFSET, play_radius};
 use crate::game::platforms::{Hazard, HazardKind, Look, Platform, PlatformKind, Sweep};
+use crate::game::props::PropKind;
 use crate::game::stage::Stage;
 use crate::game::warden_view;
 use crate::math::cylindrical::{CylAabb, CylPos, TowerProfile, delta_theta, radial, tangent};
@@ -77,6 +78,31 @@ fn keep_clear(stage: &Stage) -> Vec<CylAabb> {
     }));
     let floors = c.platforms.iter().filter(|p| p.terrace);
     out.extend(floors.map(|p| ring(p.home.y_min, p.home.y_max + 0.5)));
+    out.extend(fixtures(stage));
+    if stage.def.warden.is_some() {
+        // The rails a Warden runs on.
+        let y = stage.height;
+        out.extend([ring(y + 0.7, y + 1.4), ring(y + 4.4, y + 5.2)]);
+    }
+    out
+}
+
+/// Things with a doorway or a front that has to be seen whole.
+fn fixtures(stage: &Stage) -> Vec<CylAabb> {
+    let r = |y: f32| play_radius(&stage.profile, y);
+    let at = |theta: f32, half: f32, y0: f32, y1: f32| CylAabb::new(theta, half / r(y0), y0, y1);
+    let mut out: Vec<CylAabb> = stage
+        .shrines
+        .iter()
+        .map(|s| at(s.theta, 1.35, s.y, s.y + 3.4))
+        .collect();
+    out.push(at(stage.gate, 1.95, stage.height, stage.height + 5.6));
+    out.extend(stage.mooring.map(|m| at(m.theta, 1.2, m.y, m.y + 4.0)));
+    out.extend(stage.course.props.iter().filter_map(|p| match p.kind {
+        PropKind::Door { .. } => Some(at(p.theta, 1.45, p.y, p.y + 3.2)),
+        PropKind::Window { .. } => Some(at(p.theta, 1.9, p.y - 2.3, p.y + 2.9)),
+        _ => None,
+    }));
     out
 }
 
@@ -93,6 +119,7 @@ pub fn build(stage: &Stage) -> (StageGeometry, StageView) {
         palette: &stage.palette,
         seed: stage.seed,
         keep_clear: keep_clear(stage),
+        fixtures: fixtures(stage),
     };
     let wreckage = build_tower(&site, &mut geo, &mut lights);
     let features = feature_view::build(stage, &mut geo);
@@ -745,7 +772,8 @@ fn hazard_props(h: &Hazard, profile: &TowerProfile, out: &mut FrameData) {
 /// The summit gate: an iron arch around a glowing ward.
 fn gate_props(geo: &mut StageGeometry, stage: &Stage) {
     let y = stage.height;
-    let f = frame_at(stage.gate, world_at(&stage.profile, stage.gate, y, 0.55));
+    // Proud of the Warden's rails and pipes, which run behind it.
+    let f = frame_at(stage.gate, world_at(&stage.profile, stage.gate, y, 1.0));
     let mut add = |prim, at: Vec3, scale: Vec3, rz: f32, rgb: [f32; 3], glow: f32, mat| {
         let m = f * Mat4::from_scale_rotation_translation(scale, Quat::from_rotation_z(rz), at);
         geo.props
@@ -815,7 +843,8 @@ fn gate_props(geo: &mut StageGeometry, stage: &Stage) {
 impl StageView {
     pub fn draw(&self, stage: &Stage, rising_y: f32, alpha: f32, time: f32, out: &mut FrameData) {
         let cam_y = out.cam_y;
-        let near = |y: f32, pad: f32| (y - cam_y).abs() < 20.0 + pad;
+        let reach = out.reach;
+        let near = |y: f32, pad: f32| (y - cam_y).abs() < 20.0 + reach + pad;
         let course = &stage.course;
         let profile = &stage.profile;
         let palette = stage.palette;
@@ -1284,6 +1313,67 @@ mod tests {
             assert!(clash(&m.placed[i], &m.placed[j]).is_none(), "{i} and {j}");
         }
         assert!(m.placed.iter().all(|b| b.outer < 2.04 && b.y1 < 1.02));
+    }
+
+    /// Doors, shrines, posts and windows, whole and on solid ground.
+    #[test]
+    fn nothing_cuts_across_a_window_or_stands_half_over_a_grate() {
+        let mut windows = 0;
+        for i in 0..STAGE_COUNT * 2 {
+            let def = if i % 2 == 0 {
+                stage_def(i / 2)
+            } else {
+                tower_def(i / 2)
+            };
+            for seed in 0..4 {
+                let s = expand(i / 2, &def, seed);
+                let r = |y: f32| play_radius(&s.profile, y);
+                let straddles = |theta: f32, half: f32, y: f32| {
+                    let b = CylAabb::new(theta, half / r(y), y - 0.2, y - 0.05);
+                    let mut under = s.course.platforms.iter().filter(|p| p.terrace);
+                    under.any(|p| {
+                        // A floor that is grate all round leaves no choice.
+                        !p.solid && !p.home.is_full_ring() && p.home.overlaps(&b)
+                    })
+                };
+                let name = &def.name;
+                for h in &s.shrines {
+                    assert!(!straddles(h.theta, 1.1, h.y), "{name} {seed}: shrine");
+                }
+                assert!(!straddles(s.gate, 1.7, s.height), "{name} {seed}: gate");
+                if let Some(m) = s.mooring {
+                    assert!(!straddles(m.theta, 0.9, m.y), "{name} {seed}: post");
+                }
+                // Nor may they stand in each other's way.
+                let all = fixtures(&s);
+                for (i, a) in all.iter().enumerate() {
+                    for b in &all[i + 1..] {
+                        assert!(!a.overlaps(b), "{name} {seed}: {a:?} {b:?}");
+                    }
+                }
+                let (geo, _) = build(&s);
+                let level =
+                    |b: &CylBox| CylAabb::new(b.theta0 + b.span * 0.5, b.span * 0.5, b.y0, b.y1);
+                let trims: Vec<CylAabb> = geo
+                    .placed
+                    .iter()
+                    .filter(|b| b.span > 1.0 && b.outer > 0.4 && b.outer < 0.6 && b.y1 - b.y0 < 0.7)
+                    .map(level)
+                    .collect();
+                for b in &geo.placed {
+                    if !matches!(b.side, Mat::Glass | Mat::Grate) || b.outer > 0.12 {
+                        continue;
+                    }
+                    windows += 1;
+                    let pane = level(b);
+                    let ledge = s.course.platforms.iter().any(|p| p.home.overlaps(&pane));
+                    assert!(!ledge, "{name} {seed}: window cut by a ledge at {}", b.y0);
+                    let cut = trims.iter().any(|t| t.overlaps(&pane));
+                    assert!(!cut, "{name} {seed}: window cut by trim at {}", b.y0);
+                }
+            }
+        }
+        assert!(windows > 1500, "only {windows} windows left");
     }
 
     /// Every tower and sister tower, checked for faces that would flicker.

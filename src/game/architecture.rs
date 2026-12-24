@@ -178,8 +178,39 @@ pub struct Site<'a> {
     pub masonry: &'a Masonry,
     pub palette: &'a Palette,
     pub seed: u64,
-    /// Boxes that wreckage has to keep clear of.
+    /// Boxes that wreckage and windows have to keep clear of.
     pub keep_clear: Vec<CylAabb>,
+    /// Doorways, gates and shrines, which no trim may run across.
+    pub fixtures: Vec<CylAabb>,
+}
+
+/// The arcs left of a whole ring at `y0..y1` once a gap has been cut round
+/// every fixture it would cross, as `(start, span)`.
+fn ring_arcs(fixtures: &[CylAabb], y0: f32, y1: f32) -> Vec<(f32, f32)> {
+    let mut cuts: Vec<(f32, f32)> = fixtures
+        .iter()
+        .filter(|b| b.y_max > y0 && b.y_min < y1)
+        .map(|b| ((b.theta - b.half_theta).rem_euclid(TAU), b.half_theta * 2.0))
+        .collect();
+    if cuts.is_empty() {
+        return vec![(0.0, TAU)];
+    }
+    cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut out = Vec::new();
+    // Start at the first cut and go once round, from the end of each to the
+    // start of the next.
+    let begin = cuts[0].0;
+    let mut end = begin + cuts[0].1;
+    for (a, w) in cuts.iter().skip(1) {
+        if *a > end + 0.02 {
+            out.push((end, a - end));
+        }
+        end = end.max(a + w);
+    }
+    if begin + TAU > end + 0.02 {
+        out.push((end, begin + TAU - end));
+    }
+    out
 }
 
 /// Dressing that is animated: conduits venting steam, and trailing chains.
@@ -203,6 +234,22 @@ pub fn build_tower(site: &Site, geo: &mut StageGeometry, lights: &mut Vec<PointL
     } = *site;
     let mut rng = Rng::new(site.seed ^ 0xA5C3);
     let trim = if decor.brass { Mat::Brass } else { Mat::Iron };
+    // Rings banding the tower at regular heights and wherever its section
+    // changes. Windows have to fit between them.
+    let mut courses: Vec<f32> = Vec::new();
+    let mut y = -20.0 + decor.cornice_every * 0.5;
+    while y < height + ABOVE - 2.0 {
+        courses.push(y);
+        y += decor.cornice_every;
+    }
+    for (from, _) in masonry.tiers.iter().filter(|t| t.0 > -30.0) {
+        courses.retain(|c| (c - from).abs() > 2.5);
+        courses.push(*from - 0.3);
+    }
+    let bands = courses
+        .iter()
+        .map(|y| CylAabb::new(0.0, PI, y - 0.62, y + 0.55));
+    let busy: Vec<CylAabb> = site.keep_clear.iter().copied().chain(bands).collect();
     let pipes: Vec<(f32, f32, bool)> = (0..decor.pipes)
         .map(|_| (rng.range(0.0, TAU), rng.range(0.10, 0.20), rng.chance(0.35)))
         .collect();
@@ -255,6 +302,7 @@ pub fn build_tower(site: &Site, geo: &mut StageGeometry, lights: &mut Vec<PointL
         windows(
             &mut m,
             site,
+            &busy,
             trim,
             decor.window_density * mood,
             &mut rng,
@@ -267,36 +315,32 @@ pub fn build_tower(site: &Site, geo: &mut StageGeometry, lights: &mut Vec<PointL
         geo.add(m, y0, y1);
     }
 
-    // Cornices: rings banding the tower at regular heights and wherever its
-    // section changes, with dentils underneath.
-    let mut courses: Vec<f32> = Vec::new();
-    let mut y = -20.0 + decor.cornice_every * 0.5;
-    while y < height + ABOVE - 2.0 {
-        courses.push(y);
-        y += decor.cornice_every;
-    }
-    for (from, _) in masonry.tiers.iter().filter(|t| t.0 > -30.0) {
-        courses.retain(|c| (c - from).abs() > 2.5);
-        courses.push(*from - 0.3);
-    }
+    // Cornices, with dentils underneath, broken round every doorway.
     for y in courses {
         let mut m = geo.start();
-        m.cyl_box(
-            &CylBox::new(0.0, TAU, y, y + 0.55, ROOT, 0.50)
-                .bevel(0.14)
-                .mats(trim, trim),
-            profile,
-        );
-        m.cyl_box(
-            &CylBox::new(0.0, TAU, y - 0.28, y, ROOT, 0.30)
-                .bevel(0.06)
-                .mats(Mat::Ledge, Mat::Ledge)
-                .color([0.75; 3], 0.0),
-            profile,
-        );
+        for (t, span) in ring_arcs(&site.fixtures, y - 0.62, y + 0.55) {
+            m.cyl_box(
+                &CylBox::new(t, span, y, y + 0.55, ROOT, 0.50)
+                    .bevel(0.14)
+                    .mats(trim, trim),
+                profile,
+            );
+            m.cyl_box(
+                &CylBox::new(t, span, y - 0.28, y, ROOT, 0.30)
+                    .bevel(0.06)
+                    .mats(Mat::Ledge, Mat::Ledge)
+                    .color([0.75; 3], 0.0),
+                profile,
+            );
+        }
         let teeth = decor.ribs * 5;
         for i in 0..teeth {
             let t = TAU * i as f32 / teeth as f32;
+            let half = TAU / teeth as f32 * 0.225;
+            let tooth = CylAabb::new(t + half, half, y - 0.62, y - 0.28);
+            if site.fixtures.iter().any(|b| b.overlaps(&tooth)) {
+                continue;
+            }
             m.cyl_box(
                 &CylBox::new(t, TAU / teeth as f32 * 0.45, y - 0.62, y - 0.28, ROOT, 0.26)
                     .bevel(0.05)
@@ -600,9 +644,11 @@ fn ribs(m: &mut MeshBuilder, profile: &TowerProfile, decor: &Decor, y0: f32, y1:
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn windows(
     m: &mut MeshBuilder,
     site: &Site,
+    busy: &[CylAabb],
     trim: Mat,
     density: f32,
     rng: &mut Rng,
@@ -621,16 +667,22 @@ fn windows(
         if !rng.chance(density) {
             continue;
         }
-        let y = rng.range(y0 + 0.6, y1 - h - 0.9);
-        let r = profile.radius_at(y + h * 0.5);
-        let half = w * 0.5 / r;
-        if half * 2.6 > bay {
+        // Somewhere in the bay that the whole of it fits, frame and all.
+        let spot = (0..14).find_map(|_| {
+            let y = rng.range(y0 + 0.4, y1 - h - 0.8);
+            let r = profile.radius_at(y + h * 0.5);
+            let half = w * 0.5 / r;
+            if half * 2.6 > bay {
+                return None;
+            }
+            let c = (i as f32 + 0.5) * bay + rng.range(-0.2, 0.2) * (bay - half * 2.6);
+            let frame = CylAabb::new(c, half + 0.38 / r, y - 0.35, y + h + 0.82);
+            let whole = site.masonry.breach(c, y) + site.masonry.breach(c, y + h) == 0.0;
+            (whole && !busy.iter().any(|b| b.overlaps(&frame))).then_some((y, r, half, c))
+        });
+        let Some((y, r, half, c)) = spot else {
             continue;
-        }
-        let c = (i as f32 + 0.5) * bay + rng.range(-0.2, 0.2) * (bay - half * 2.6);
-        if site.masonry.breach(c, y) + site.masonry.breach(c, y + h) > 0.0 {
-            continue;
-        }
+        };
         let glow = accent.to_array();
         let mut add =
             |t0: f32, span: f32, a: f32, b: f32, out: f32, mat: Mat, col: [f32; 3], e: f32| {
@@ -764,6 +816,7 @@ mod tests {
             palette: &Palette::default(),
             seed: 3,
             keep_clear: vec![busy],
+            fixtures: vec![],
         };
         let mut geo = StageGeometry::default();
         let mut lights = Vec::new();

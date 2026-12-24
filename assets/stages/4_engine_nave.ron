@@ -23,6 +23,7 @@
     ),
     decor: (ribs: 16, rib_metal: true, cornice_every: 10.0, window: Glass, window_density: 0.50, pipes: 9, brass: true),
     mooring: GearShaft,
+    cast: [(Carillonneur, 0.3), (Votary, 0.4), (Sootcloak, 0.3), (Binder, 0.35), (FalseEmber, 0.2)],
     warden: (
         name: "The Engine Warden", shape: Engine, hp: 115.0, pace: 1.02, turn: 0.46,
         moves: [(Charge, 2.4), (Slam, 1.8), (Volley, 1.6), (Rubble, 1.2)],

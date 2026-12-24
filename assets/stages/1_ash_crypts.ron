@@ -25,6 +25,7 @@
     ),
     decor: (ribs: 12, rib_metal: false, cornice_every: 9.5, window: Grate, window_density: 0.34, pipes: 4, brass: false),
     mooring: RuinedColossus,
+    cast: [(Archer, 0.5)],
     warden: (
         name: "The Ossuary Warden", shape: Ossuary, hp: 60.0, pace: 0.92, turn: 0.42,
         moves: [(Slam, 3.0), (Rubble, 1.6), (Volley, 1.2)],

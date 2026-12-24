@@ -8,6 +8,7 @@
 
 mod app;
 mod config;
+mod diary;
 mod engine;
 mod game;
 mod math;
@@ -35,6 +36,13 @@ REVOLVE
   --stage N              practise stratum N (1-6) without touching your save
   --at Y                 start on the first ledge at height Y (metres)
   --day N                use the daily tower of day N, counted from 1970
+  --foe NAME             practise on one enemy, or several if repeated:
+                         Halberdier, Gargoyle, Turret, Sootcloak, Votary,
+                         Binder, Imp, HollowWalker, Archer, Carillonneur or
+                         FalseEmber
+
+Playtesting:
+  --playtest DIR         keep a log, and a picture every few seconds, in DIR
 
 Verification:
   --headless             render offscreen, without a window, audio or saves
@@ -54,8 +62,10 @@ struct Cli {
     options: Options,
     smoke_frames: Option<u32>,
     screenshot: Option<PathBuf>,
+    playtest: Option<PathBuf>,
     size: Option<(u32, u32)>,
     at: Option<f32>,
+    foes: Vec<game::stage::EnemyKind>,
     stage: Option<usize>,
     scene: Option<Shot>,
 }
@@ -77,7 +87,13 @@ impl Cli {
                 "--smoke-frames" => cli.smoke_frames = Some(num(&a, &value()?)?),
                 "--at" => cli.at = Some(num(&a, &value()?)?),
                 "--day" => cli.options.day = Some(num(&a, &value()?)?),
+                "--foe" => {
+                    let name = value()?;
+                    let foe = ron::from_str(&name).map_err(|_| format!("no enemy '{name}'"))?;
+                    cli.foes.push(foe);
+                }
                 "--screenshot" => cli.screenshot = Some(value()?.into()),
+                "--playtest" => cli.playtest = Some(value()?.into()),
                 "--stage" => {
                     let n: usize = num(&a, &value()?)?;
                     if !(1..=game::stage::STAGE_COUNT).contains(&n) {
@@ -119,7 +135,8 @@ impl Cli {
             }
         }
         // Starting on a stratum implies playing it.
-        if cli.scene.is_none() && (cli.stage.is_some() || cli.at.is_some()) {
+        let play = cli.stage.is_some() || cli.at.is_some() || !cli.foes.is_empty();
+        if cli.scene.is_none() && play {
             cli.scene = Some(Shot::Play);
         }
         cli.options.practice = cli.scene.is_some();
@@ -132,6 +149,9 @@ impl Cli {
         }
         if let Some(y) = self.at {
             app.teleport(y);
+        }
+        if !self.foes.is_empty() {
+            app.send_for(&self.foes);
         }
     }
 }
@@ -192,6 +212,11 @@ impl Host {
             self.cursor = want;
         }
         if let Some(r) = &mut self.renderer
+            && let Some(path) = self.app.diary.as_mut().and_then(|d| d.due())
+        {
+            r.snapshot(path);
+        }
+        if let Some(r) = &mut self.renderer
             && !r.render(&mut frame, &mut self.app.ui)
         {
             // Occluded or resizing: don't spin at full speed.
@@ -224,7 +249,8 @@ impl ApplicationHandler for Host {
             .map_err(|e| format!("could not open a window: {e}"))
             .and_then(|w| {
                 let w = Arc::new(w);
-                Renderer::for_window(w.clone(), d.vsync).map(|r| (w, r))
+                let watched = self.cli.playtest.is_some();
+                Renderer::for_window(w.clone(), d.vsync, watched).map(|r| (w, r))
             });
         match made {
             Ok((w, r)) => {
@@ -333,7 +359,11 @@ fn run() -> Result<(), String> {
         return run_headless(cli);
     }
     let el = EventLoop::new().map_err(|e| e.to_string())?;
-    let app = App::new(cli.options.clone());
+    let mut app = App::new(cli.options.clone());
+    if let Some(dir) = &cli.playtest {
+        let diary = diary::Diary::open(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        app.diary = Some(diary);
+    }
     let now = Instant::now();
     let mut host = Host {
         cli,

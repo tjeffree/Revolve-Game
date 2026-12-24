@@ -4,10 +4,18 @@
 
 use crate::game::physics::{Body, play_radius};
 use crate::game::platforms::Course;
+use crate::game::props::PropKind;
 use crate::game::stage::{EnemyKind, EnemySpawn};
 use crate::math::cylindrical::{CylAabb, TowerProfile, delta_theta, wrap_theta};
 use crate::math::{approach, damp};
 use std::f32::consts::TAU;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+mod classes;
+pub use classes::{Act, Craft, LURE, Told};
+
+/// Seconds a paladin has to sing before anyone is healed.
+const LITANY_TIME: f32 = 1.6;
 
 /// Enemies farther than this above or below the player sleep.
 const ACTIVE_RANGE: f32 = 20.0;
@@ -28,6 +36,8 @@ pub enum Mood {
 
 #[derive(Debug, Clone)]
 pub struct Enemy {
+    /// Its own for life; its place in the list is not.
+    pub id: u32,
     pub kind: EnemyKind,
     pub body: Body,
     pub prev: (f32, f32),
@@ -55,6 +65,7 @@ pub struct Enemy {
     pub asleep: Option<f32>,
     /// Platform a guard was posted on.
     pub ledge: Option<u32>,
+    pub craft: Craft,
 }
 
 /// What an enemy did this step.
@@ -70,22 +81,59 @@ pub enum Action {
         vy: f32,
     },
     BeamOn,
+    /// Throw down a cloud of soot.
+    Smoke,
+    /// Call a light down on where the hunter stands.
+    Judge,
+    /// Begin a litany, and finish one.
+    Chant,
+    Mend,
+    /// Drop an ember, startled out of a litany.
+    Spill,
+    Summon,
+    Hex {
+        vx: f32,
+        vy: f32,
+    },
+    /// An arrow toward this side, all the way round.
+    Loose {
+        dir: f32,
+    },
+    /// Reached the ember it was after.
+    Snatch,
+    /// A beat of the bar has gone by.
+    Beat(u8),
+    /// The faintest click from something that should not have clockwork in it.
+    Tick,
 }
 
 impl Enemy {
     pub fn spawn(s: &EnemySpawn, stage: usize, course: &Course, profile: &TowerProfile) -> Self {
-        let scale = 1.0 + 0.20 * stage as f32;
+        static NEXT: AtomicU32 = AtomicU32::new(1);
+        // An imp is one blow on any stratum.
+        let scale = match s.kind {
+            EnemyKind::Imp => 1.0,
+            _ => 1.0 + 0.20 * stage as f32,
+        };
         let (hp, half_w, height) = match s.kind {
             EnemyKind::Halberdier => (6.0, 0.55, 2.0),
             EnemyKind::Gargoyle => (4.0, 0.60, 1.2),
             EnemyKind::Turret => (5.0, 0.65, 1.5),
+            EnemyKind::Sootcloak => (4.0, 0.50, 1.6),
+            EnemyKind::Votary => (9.0, 0.72, 2.3),
+            EnemyKind::Binder => (5.0, 0.50, 2.2),
+            EnemyKind::Imp => (1.5, 0.36, 0.8),
+            EnemyKind::HollowWalker => (8.0, 0.60, 2.2),
+            EnemyKind::Archer => (4.0, 0.55, 1.6),
+            EnemyKind::Carillonneur => (5.0, 0.60, 1.7),
+            EnemyKind::FalseEmber => (3.0, 0.40, 0.9),
         };
         let r = play_radius(profile, s.y);
         // Guards patrol the ledge they were posted on.
         let mut leash = 3.0 / r;
         let mut theta = s.theta;
         let mut ledge = None;
-        if s.kind == EnemyKind::Halberdier
+        if s.kind.walks()
             && let Some((id, p)) = course.platforms.iter().enumerate().find(|(_, p)| {
                 !p.is_wall()
                     && (p.home.y_max - s.y).abs() < 0.3
@@ -97,7 +145,8 @@ impl Enemy {
             ledge = Some(id as u32);
             leash = (p.home.half_theta - (half_w + 0.15) / r).max(0.0);
         }
-        Self {
+        let mut e = Self {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
             kind: s.kind,
             body: Body {
                 theta: wrap_theta(theta),
@@ -125,7 +174,10 @@ impl Enemy {
             cooldown: 0.8,
             asleep: s.asleep,
             ledge,
-        }
+            craft: Craft::default(),
+        };
+        e.train(stage, course);
+        e
     }
 
     /// Shift it, post and all: its ledge moved, or the tower turned past it.
@@ -138,12 +190,45 @@ impl Enemy {
 
     /// On the wing, so nothing the tower does moves it.
     pub fn is_adrift(&self) -> bool {
-        self.kind == EnemyKind::Gargoyle && self.asleep.is_none()
+        match self.kind {
+            EnemyKind::Gargoyle => self.asleep.is_none(),
+            // Pretends to be fixed to the tower, but is not.
+            EnemyKind::Imp | EnemyKind::FalseEmber => true,
+            _ => false,
+        }
+    }
+
+    /// A false ember that nobody has seen through yet.
+    pub fn is_lure(&self) -> bool {
+        self.kind == EnemyKind::FalseEmber && self.asleep.is_some()
+    }
+
+    /// Fights hand to hand, so thorns can answer it.
+    pub fn is_melee(&self) -> bool {
+        !matches!(
+            self.kind,
+            EnemyKind::Turret | EnemyKind::Gargoyle | EnemyKind::Archer
+        )
+    }
+
+    /// Free to attack: rested, and on the beat if somebody is conducting.
+    fn ready(&self) -> bool {
+        match self.craft.told.beat {
+            Some(k) => k > 0.86 && self.cooldown < 1.2,
+            None => self.cooldown == 0.0,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn hold_fire(&mut self, secs: f32) {
+        self.cooldown = secs;
     }
 
     /// The ground has lurched under its feet.
     pub fn unbalance(&mut self) {
-        let standing = self.kind == EnemyKind::Halberdier;
+        // A knight that size only loses the thread of what it was singing.
+        self.falter();
+        let standing = self.kind.walks() && self.kind != EnemyKind::Votary;
         if standing && !matches!(self.mood, Mood::Stagger | Mood::Strike) {
             self.enter(Mood::Stagger);
         }
@@ -160,10 +245,21 @@ impl Enemy {
 
     pub fn windup_time(&self) -> f32 {
         self.haste
-            * match self.kind {
-                EnemyKind::Halberdier => 0.58,
-                EnemyKind::Gargoyle => 0.68,
-                EnemyKind::Turret => 0.95,
+            * match (self.kind, self.craft.act) {
+                (EnemyKind::Halberdier, _) => 0.58,
+                (EnemyKind::Gargoyle, _) => 0.68,
+                (EnemyKind::Turret, _) => 0.95,
+                // The light lands when it lands, however high the tower.
+                (_, Act::Judge) => return crate::game::world::STRIKE_TIME,
+                (_, Act::Smoke) => 0.70,
+                (_, Act::Cut) => 0.80,
+                (_, Act::Litany) => 0.80,
+                (_, Act::Bind) => 1.10,
+                (_, Act::Hex) => 0.85,
+                (EnemyKind::Votary, _) => 0.80,
+                (EnemyKind::HollowWalker, _) => 0.95,
+                (EnemyKind::Archer, _) => 0.90,
+                _ => 0.78,
             }
     }
 
@@ -172,13 +268,19 @@ impl Enemy {
         if self.mood == Mood::Windup {
             (self.timer / self.windup_time()).clamp(0.0, 1.0)
         } else {
-            0.0
+            self.conducts().unwrap_or(0.0)
         }
     }
 
     /// A raised shield stops shots from the front while on guard.
     pub fn blocks(&self, shot_vx: f32) -> bool {
-        self.kind == EnemyKind::Halberdier && self.mood == Mood::Idle && shot_vx * self.facing < 0.0
+        let guarded = match self.kind {
+            EnemyKind::Halberdier | EnemyKind::Votary => self.mood == Mood::Idle,
+            // There is nothing in there to hit until it has reached out.
+            EnemyKind::HollowWalker => !matches!(self.mood, Mood::Recover | Mood::Stagger),
+            _ => false,
+        };
+        guarded && shot_vx * self.facing < 0.0
     }
 
     /// Apply damage. Returns true if this killed it.
@@ -186,6 +288,9 @@ impl Enemy {
         self.asleep = None;
         self.hp -= amount;
         self.flash = 1.0;
+        if self.flinch(amount, knock) {
+            return self.hp <= 0.0;
+        }
         // Heavy hits interrupt; a lunge in progress cannot be stopped.
         if self.kind != EnemyKind::Turret && self.mood != Mood::Strike {
             self.body.vx = knock;
@@ -215,17 +320,49 @@ impl Enemy {
         let dy = player.centre_y() - self.body.centre_y();
         if let Some(near) = self.asleep {
             if dx.hypot(dy) > near {
+                let second = self.clock.floor() != (self.clock - dt).floor();
+                if self.is_lure() && second && dx.hypot(dy) < 7.0 {
+                    out.push(Action::Tick);
+                }
                 return;
             }
             // A clear start before it can do anything.
             self.asleep = None;
-            self.cooldown = 1.1;
-            out.push(Action::Wake);
+            if self.kind == EnemyKind::FalseEmber {
+                self.cooldown = 0.0;
+            } else {
+                self.cooldown = 1.1;
+                out.push(Action::Wake);
+            }
+        }
+        if !self.gather_wits(dt, out) {
+            return;
         }
         match self.kind {
             EnemyKind::Halberdier => self.halberdier(dx, dy, r, dt, out),
             EnemyKind::Gargoyle => self.gargoyle(dx, dy, r, dt, out),
             EnemyKind::Turret => self.turret(dx, dy, dt, out),
+            EnemyKind::Sootcloak => self.sootcloak(dx, dy, r, dt, out),
+            EnemyKind::Votary => self.votary(dx, dy, r, dt, out),
+            EnemyKind::Binder => self.binder(dx, dy, dt, out),
+            EnemyKind::Imp => self.imp(dx, dy, r, dt, out),
+            EnemyKind::HollowWalker => self.walker(dx, dy, r, dt, out),
+            EnemyKind::Archer => self.archer(dx, dy, dt, out),
+            EnemyKind::Carillonneur => self.carillonneur(dx, dy, r, dt, out),
+            EnemyKind::FalseEmber => self.false_ember(dx, dy, r, dt, out),
+        }
+    }
+
+    /// Move, but never leave the ledge; turn round at its ends on patrol.
+    fn keep_post(&mut self, sees: bool, r: f32, dt: f32) {
+        self.body.theta = wrap_theta(self.body.theta + self.body.vx * dt / r);
+        let off = delta_theta(self.home.0, self.body.theta);
+        if off.abs() > self.leash {
+            self.body.theta = wrap_theta(self.home.0 + self.leash * off.signum());
+            if self.mood == Mood::Idle && !sees {
+                self.facing = -off.signum();
+            }
+            self.body.vx = 0.0;
         }
     }
 
@@ -241,7 +378,7 @@ impl Enemy {
                         0.0
                     };
                     self.body.vx = approach(self.body.vx, speed, 24.0 * dt);
-                    if dx.abs() < 4.8 && self.cooldown == 0.0 {
+                    if dx.abs() < 4.8 && self.ready() {
                         self.enter(Mood::Windup);
                         out.push(Action::Telegraph);
                     }
@@ -276,16 +413,7 @@ impl Enemy {
                 }
             }
         }
-        self.body.theta = wrap_theta(self.body.theta + self.body.vx * dt / r);
-        // Never leave the ledge; turn round at its ends while patrolling.
-        let off = delta_theta(self.home.0, self.body.theta);
-        if off.abs() > self.leash {
-            self.body.theta = wrap_theta(self.home.0 + self.leash * off.signum());
-            if self.mood == Mood::Idle && !sees {
-                self.facing = -off.signum();
-            }
-            self.body.vx = 0.0;
-        }
+        self.keep_post(sees, r, dt);
     }
 
     fn gargoyle(&mut self, dx: f32, dy: f32, r: f32, dt: f32, out: &mut Vec<Action>) {
@@ -313,7 +441,7 @@ impl Enemy {
 
         self.aim = dx.atan2(-dy);
         match self.mood {
-            Mood::Idle if near && self.cooldown == 0.0 => {
+            Mood::Idle if near && self.ready() => {
                 self.enter(Mood::Windup);
                 out.push(Action::Telegraph);
             }
@@ -348,7 +476,7 @@ impl Enemy {
                 if near {
                     let off = turn(self.aim, to - self.sweep_dir * SWEEP * 0.5);
                     self.aim += off.clamp(-1.6 * dt, 1.6 * dt);
-                    if self.cooldown == 0.0 && off.abs() < 0.12 {
+                    if self.ready() && off.abs() < 0.12 {
                         self.enter(Mood::Windup);
                         out.push(Action::Telegraph);
                     }
@@ -415,7 +543,23 @@ impl Enemy {
                 let across = (px * uy - py * ux).abs();
                 (0.0..TURRET_BEAM).contains(&along) && across < 0.52
             }
-            EnemyKind::Gargoyle => false,
+            EnemyKind::Sootcloak => {
+                let dy = target.centre_y() - (self.body.y + 0.8);
+                let ahead = dx * self.facing;
+                ahead > -0.4 && ahead < 1.1 + target.half_w && dy.abs() < 1.1
+            }
+            EnemyKind::Votary if self.craft.act == Act::Main => {
+                let dy = target.centre_y() - (self.body.y + 1.0);
+                let ahead = dx * self.facing;
+                ahead > -0.5 && ahead < 2.2 + target.half_w && dy.abs() < 1.3
+            }
+            EnemyKind::HollowWalker => {
+                let dy = target.centre_y() - (self.body.y + 1.0);
+                let ahead = dx * self.facing;
+                ahead > -0.4 && ahead < 1.6 + target.half_w && dy.abs() < 1.3
+            }
+            EnemyKind::FalseEmber => dx.hypot(target.centre_y() - self.body.centre_y()) < 0.95,
+            _ => false,
         }
     }
 }

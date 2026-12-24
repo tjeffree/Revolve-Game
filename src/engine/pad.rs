@@ -159,33 +159,10 @@ impl LayoutChoice {
     }
 }
 
-/// What left and right on the D-pad do in play.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub enum DpadUse {
-    /// Walk, until the stick is used for that; then turn the tower.
-    #[default]
-    Auto,
-    Turn,
-    Walk,
-}
-
-impl DpadUse {
-    pub const ALL: [Self; 3] = [Self::Auto, Self::Turn, Self::Walk];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Auto => "Auto",
-            Self::Turn => "Turns the tower",
-            Self::Walk => "Walks",
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PadSettings {
     pub layout: LayoutChoice,
-    pub dpad: DpadUse,
     pub buttons: BTreeMap<Action, PadButton>,
 }
 
@@ -193,7 +170,7 @@ impl Default for PadSettings {
     fn default() -> Self {
         Self {
             layout: LayoutChoice::Auto,
-            dpad: DpadUse::Auto,
+
             buttons: BTreeMap::from([
                 (Action::Jump, PadButton::South),
                 (Action::Attack, PadButton::West),
@@ -268,7 +245,7 @@ impl PadSettings {
     pub fn label(&self, a: Action, layout: Layout) -> String {
         match a {
             Action::Left | Action::Right | Action::Up | Action::Down => "Stick / D-Pad".into(),
-            Action::TurnLeft | Action::TurnRight => "D-Pad / R-Stick".into(),
+            Action::TurnLeft | Action::TurnRight => "Right Stick".into(),
             Action::Confirm => layout.label(layout.confirm()),
             Action::Back => layout.label(layout.back()),
             Action::Pause => layout.label(PadButton::Start),

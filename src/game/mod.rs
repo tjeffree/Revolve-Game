@@ -2,6 +2,7 @@
 
 pub mod architecture;
 pub mod autopilot;
+pub mod cast;
 pub mod combat;
 pub mod enemies;
 pub mod feature_view;
@@ -20,6 +21,8 @@ pub mod props;
 pub mod scene;
 pub mod stage;
 pub mod stage_view;
+pub mod troupe;
+pub mod troupe_view;
 pub mod warden;
 pub mod warden_view;
 pub mod world;

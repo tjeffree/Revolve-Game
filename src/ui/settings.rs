@@ -4,7 +4,7 @@
 use crate::config::{FRAME_CAPS, RESOLUTIONS, Settings};
 use crate::engine::audio::Cue;
 use crate::engine::input::{Action, Bindings};
-use crate::engine::pad::{DpadUse, Layout, LayoutChoice, PadButton, PadSettings};
+use crate::engine::pad::{Layout, LayoutChoice, PadButton, PadSettings};
 use crate::engine::ui::{Align, FontId, Rect, UiBatch};
 use crate::ui::{
     AMBER, CYAN, DIM, GOLD, INK, IRON, MUTED, Menu, PALE_GOLD, PLATE_LOW, PLATE_TOP, TEXT, UiInput,
@@ -26,9 +26,8 @@ const TABS: [(Tab, &str); 3] = [
     (Tab::Controls, "Controls"),
 ];
 
-/// Rows of the Controls tab below the list of bindings.
+/// Row of the Controls tab just below the list of bindings.
 const LAYOUT_ROW: usize = Action::REBINDABLE.len();
-const DPAD_ROW: usize = LAYOUT_ROW + 1;
 
 #[derive(Debug, Default)]
 pub struct SettingsScreen {
@@ -117,7 +116,6 @@ impl SettingsScreen {
                             other => other.resolve(self.detected).name().into(),
                         },
                     ),
-                    Row::Choice("D-Pad", s.controller.dpad.name().into()),
                     Row::Reset,
                 ])
                 .collect(),
@@ -154,11 +152,7 @@ impl SettingsScreen {
                 let at = all.iter().position(|l| *l == s.controller.layout);
                 s.controller.layout = all[cycle(all.len(), at.unwrap_or(0))];
             }
-            (Tab::Controls, DPAD_ROW) => {
-                let all = DpadUse::ALL;
-                let at = all.iter().position(|d| *d == s.controller.dpad);
-                s.controller.dpad = all[cycle(all.len(), at.unwrap_or(0))];
-            }
+
             (Tab::Audio, 0) => s.audio.master = nudge(s.audio.master),
             (Tab::Audio, 1) => s.audio.sfx = nudge(s.audio.sfx),
             (Tab::Audio, 2) => s.audio.music = nudge(s.audio.music),
@@ -627,9 +621,6 @@ mod tests {
             seen.push(r.s.controller.layout);
         }
         assert_eq!(seen, LayoutChoice::ALL);
-        r.frame(go(|i| i.down = true), None);
-        r.frame(go(|i| i.right = true), None);
-        assert_eq!(r.s.controller.dpad, DpadUse::Turn);
     }
 
     #[test]

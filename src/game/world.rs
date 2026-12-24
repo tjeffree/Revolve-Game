@@ -11,6 +11,7 @@ use crate::game::platforms::HazardKind;
 use crate::game::player::{Intent, MoveEvent, Player, TechSet};
 use crate::game::props::{PropKind, Struck};
 use crate::game::stage::{EnemyKind, Quirk, Stage};
+use crate::game::troupe::Smoke;
 use crate::game::warden::{Deed, Mood, Warden};
 use crate::math::cylindrical::{delta_theta, wrap_theta};
 use crate::math::rng::Rng;
@@ -66,6 +67,37 @@ pub enum EventKind {
     Incoming,
     Warden(Deed),
     Lightning,
+    /// A flask of soot has burst, or a cloud been blown away.
+    Smoke,
+    /// A sweep caught out of its cloud.
+    Exposed,
+    /// A paladin's litany: begun, finished, or broken off.
+    Chant,
+    Mended,
+    Broken,
+    /// Its light coming down.
+    Judgement,
+    Summoned,
+    Snatched,
+    /// One of the four beats of a bard's bar.
+    Beat(u8),
+    /// Embers do not tick.
+    Tick,
+}
+
+/// What last did the hunter any harm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Harm {
+    Slag,
+    Hazard(HazardKind),
+    Lightning,
+    Judgement,
+    Bolt,
+    /// Something that came round the tower.
+    LongShot,
+    OwnShot,
+    Foe(EnemyKind),
+    Warden,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,6 +149,9 @@ pub struct World {
     /// Lightning about to strike, and seconds until the next looks for us.
     pub strikes: Vec<Strike>,
     next_strike: f32,
+    pub smokes: Vec<Smoke>,
+    /// Set just before each call to [`World::hurt`].
+    pub blame: Option<Harm>,
 }
 
 /// Lightning gathering over a bearing.
@@ -126,6 +161,8 @@ pub struct Strike {
     pub y: f32,
     /// Counts up to [`STRIKE_TIME`].
     pub t: f32,
+    /// The paladin who called for it, if it is a judgement and not weather.
+    pub by: Option<u32>,
 }
 
 /// Seconds of warning before lightning lands.
@@ -182,6 +219,8 @@ impl World {
             wind: 1.0,
             strikes: Vec::new(),
             next_strike: 4.0,
+            smokes: Vec::new(),
+            blame: None,
             player,
             tech,
             time: 0.0,
@@ -272,7 +311,10 @@ impl World {
 
         self.track_safe_ground();
         self.step_rings(dt);
+        self.deafen(dt);
+        self.brief_enemies();
         self.step_combat(&intent, dt);
+        self.step_smoke(dt);
         self.step_warden(dt);
         self.step_storm(dt);
         self.check_hazards();
@@ -306,6 +348,9 @@ impl World {
             return;
         }
         for s in &mut self.shots {
+            s.theta = wrap_theta(s.theta - by);
+        }
+        for s in &mut self.smokes {
             s.theta = wrap_theta(s.theta - by);
         }
         let hard = self.player.turning.abs() > 7.0;
@@ -410,6 +455,7 @@ impl World {
             } else {
                 10.0
             };
+            self.blame = Some(Harm::Hazard(h.kind));
             self.hurt(1, away * 6.0, lift);
         }
     }
@@ -434,6 +480,7 @@ impl World {
     fn swallow(&mut self) {
         self.emit(EventKind::Swallowed);
         self.player.iframes = 0.0;
+        self.blame = Some(Harm::Slag);
         self.hurt(1, 0.0, 0.0);
         if self.outcome.is_some() {
             return;
@@ -501,20 +548,21 @@ impl World {
         true
     }
 
-    /// The needle's own law: lightning gathers wherever the hunter stands.
+    /// The needle's own law: lightning gathers wherever the hunter stands. A
+    /// paladin's judgement falls the same way, but only so far.
     fn step_storm(&mut self, dt: f32) {
-        let Some(Quirk::Storm(every)) = self.stage.def.quirk else {
-            return;
-        };
         let b = self.player.body;
-        self.next_strike -= dt;
-        if self.next_strike <= 0.0 {
-            self.next_strike = every;
-            self.strikes.push(Strike {
-                theta: b.theta,
-                y: b.y,
-                t: 0.0,
-            });
+        if let Some(Quirk::Storm(every)) = self.stage.def.quirk {
+            self.next_strike -= dt;
+            if self.next_strike <= 0.0 {
+                self.next_strike = every;
+                self.strikes.push(Strike {
+                    theta: b.theta,
+                    y: b.y,
+                    t: 0.0,
+                    by: None,
+                });
+            }
         }
         let r = play_radius(&self.stage.profile, b.y);
         let mut landed = Vec::new();
@@ -527,13 +575,21 @@ impl World {
         }
         self.strikes.retain(|s| s.t < STRIKE_TIME + 0.22);
         for s in landed {
+            let (kind, tall) = match s.by {
+                Some(_) => (EventKind::Judgement, 2.6),
+                None => (EventKind::Lightning, 9.0),
+            };
             self.events.push(Event {
-                kind: EventKind::Lightning,
+                kind,
                 theta: s.theta,
                 y: s.y,
             });
             let off = delta_theta(s.theta, b.theta) * r;
-            if off.abs() < 1.1 && (b.y - s.y).abs() < 9.0 {
+            if off.abs() < 1.1 && (b.y - s.y).abs() < tall {
+                self.blame = Some(match s.by {
+                    Some(_) => Harm::Judgement,
+                    None => Harm::Lightning,
+                });
                 self.hurt(1, off.signum() * 7.0, 8.0);
             }
         }
@@ -698,10 +754,8 @@ mod tests {
         let wall = PropKind::Facade { half: 1.5, h: 5.0 };
         let mut w = yard(0, vec![Prop::new(wall, 3.0 + 4.0 / 17.0, 0.0)]);
         w.shots.push(crate::game::combat::Shot::hostile(
-            3.0 + 9.0 / 17.0,
-            1.2,
-            -9.0,
-            0.0,
+            (3.0 + 9.0 / 17.0, 1.2),
+            (-9.0, 0.0),
         ));
         for _ in 0..80 {
             w.step(&Intent::default(), SIM_DT);
@@ -725,7 +779,7 @@ mod tests {
         w.enemies.truncate(1);
         assert!(w.enemies[0].ledge.is_some());
         w.shots
-            .push(crate::game::combat::Shot::hostile(1.0, 14.0, 0.0, 0.0));
+            .push(crate::game::combat::Shot::hostile((1.0, 14.0), (0.0, 0.0)));
         let turn = Intent {
             turn: 1.0,
             ..Default::default()

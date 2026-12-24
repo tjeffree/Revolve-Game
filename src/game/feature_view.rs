@@ -1034,6 +1034,7 @@ fn draw_prop(
                 );
             }
             glow(out, at + bob, 1.0, c * 0.7);
+            ember_sparks(at + bob + away * 0.1, time, p.theta * 9.0, 1.0, out);
             lights.push((at + bob + away * 0.4, 5.0, c * 3.0));
         }
         PropKind::Keyway => {
@@ -1072,6 +1073,25 @@ fn draw_prop(
             lights.push((at, 6.0, c * 2.2 * beat));
         }
         PropKind::Pin { .. } | PropKind::Ember | PropKind::Facade { .. } => {}
+    }
+}
+
+/// Sparks off an ember: up for a real one (`way` = 1), as heat goes.
+pub fn ember_sparks(at: Vec3, time: f32, seed: f32, way: f32, out: &mut FrameData) {
+    let c = Vec3::new(1.0, 0.46, 0.14);
+    for k in 0..5 {
+        let k = k as f32;
+        let f = (time * 0.55 + seed + k * 0.2).fract();
+        let a = seed * 3.0 + k * 2.4 + f * 2.5;
+        let drift = Vec3::new(a.sin(), 0.0, a.cos()) * (0.10 + 0.14 * f);
+        let pos = at + drift + Vec3::Y * way * (0.12 + 1.15 * f);
+        let glow = c * 3.0 * (1.0 - f) * smoothstep(0.0, 0.15, f);
+        out.sprites.push(Sprite::new(
+            SpriteKind::Glow,
+            pos,
+            0.075 * (1.0 - 0.5 * f),
+            glow.extend(0.0),
+        ));
     }
 }
 

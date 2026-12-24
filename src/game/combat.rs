@@ -9,7 +9,7 @@ use crate::game::player::{Intent, MoveEvent, Tech};
 use crate::game::props::{Struck, WAVE_HEIGHT, WAVE_SPEED};
 use crate::game::stage::{EnemyKind, EnemySpawn};
 use crate::game::warden::{Deed, Part};
-use crate::game::world::{Event, EventKind, World};
+use crate::game::world::{Event, EventKind, Harm, World};
 use crate::math::cylindrical::{CylAabb, delta_theta, wrap_theta};
 use std::f32::consts::{PI, TAU};
 
@@ -79,8 +79,11 @@ pub struct Shot {
     pub swept: f32,
     /// Times it has been batted back into orbit.
     pub volley: u32,
-    /// Enemies already pierced.
-    hit: Vec<usize>,
+    /// Enemies already pierced, by their own numbers: their places in the list
+    /// shift whenever one of them dies.
+    pub hit: Vec<u32>,
+    /// Has given warning that it is about to arrive from behind.
+    pub whined: bool,
 }
 
 /// An orbiting shot dies this far round, just past whoever fired it.
@@ -93,22 +96,15 @@ const RETURN_WARNING: f32 = 0.8;
 const SHOT_RANGE: f32 = 32.0;
 
 impl Shot {
-    /// Past the far side of the tower.
-    pub fn is_returning(&self) -> bool {
-        self.orbits && self.swept > PI
-    }
-}
-
-impl Shot {
-    #[cfg(test)]
-    pub fn hostile(theta: f32, y: f32, vx: f32, vy: f32) -> Self {
+    /// An ordinary enemy bolt from `(theta, y)`.
+    pub fn hostile(from: (f32, f32), v: (f32, f32)) -> Self {
         Self {
-            theta,
-            y,
-            prev: (theta, y),
-            vx,
-            vy,
-            life: 3.0,
+            theta: from.0,
+            y: from.1,
+            prev: from,
+            vx: v.0,
+            vy: v.1,
+            life: 3.2,
             damage: 1.0,
             friendly: false,
             pierce: false,
@@ -117,7 +113,13 @@ impl Shot {
             swept: 0.0,
             volley: 0,
             hit: vec![],
+            whined: false,
         }
+    }
+
+    /// Past the far side of the tower.
+    pub fn is_returning(&self) -> bool {
+        self.orbits && self.swept > PI
     }
 }
 
@@ -174,7 +176,7 @@ impl Fight {
 }
 
 impl World {
-    fn at(&mut self, kind: EventKind, theta: f32, y: f32) {
+    pub(super) fn at(&mut self, kind: EventKind, theta: f32, y: f32) {
         self.events.push(Event { kind, theta, y });
     }
 
@@ -373,6 +375,7 @@ impl World {
                     s.volley += 1;
                     s.swept = 0.0;
                     s.life = f32::MAX;
+                    s.whined = false;
                     s.hit.clear();
                     hits.push((s.theta, s.y));
                 }
@@ -382,6 +385,7 @@ impl World {
                 // A bolt meant for the whole ring keeps going the other way.
                 s.life = if s.orbits { f32::MAX } else { 1.4 };
                 s.swept = 0.0;
+                s.whined = false;
                 s.color = [255, 240, 190];
                 // Straight back along its path, but never into our own face.
                 (s.vx, s.vy) = (-s.vx * 2.2, -s.vy * 2.2);
@@ -474,6 +478,7 @@ impl World {
             self.wound(n, SLAM_DAMAGE, side * 8.0);
         }
         self.hit_course(&area, self.player.facing);
+        self.blow_smoke(b.theta, b.y);
         self.stage.course.jolt(b.theta, b.y, half * 3.0);
         self.fight.next_id += 1;
         self.strike_warden(&area, self.fight.next_id, 1, SLAM_DAMAGE);
@@ -549,6 +554,7 @@ impl World {
                 swept: 0.0,
                 volley: 0,
                 hit: vec![],
+                whined: false,
             });
         }
     }
@@ -568,14 +574,16 @@ impl World {
             s.prev = (s.theta, s.y);
             s.life -= dt;
             if s.orbits {
-                let before = s.swept;
                 let rate = s.vx.abs() / play_radius(&self.stage.profile, s.y);
                 s.swept += rate * dt;
-                // A rising whine as one of our own comes home.
-                let warn = TAU - rate * RETURN_WARNING;
+                // A rising whine as one of our own comes home, or an arrow
+                // that went the long way round is about to arrive.
+                let safe = s.friendly && self.loadout.has(Relic::CometCore);
                 let level = (s.y - here - 0.9).abs() < 2.0;
-                if before < warn && s.swept >= warn && level && !self.loadout.has(Relic::CometCore)
-                {
+                let gap = delta_theta(s.theta, self.player.body.theta) * s.vx.signum();
+                let soon = gap.rem_euclid(TAU) < rate * RETURN_WARNING;
+                if s.swept > PI && soon && level && !safe && !s.whined {
+                    s.whined = true;
                     self.at(EventKind::Incoming, s.theta, s.y);
                 }
                 if s.swept > ORBIT || (s.y - here).abs() > SHOT_RANGE {
@@ -607,6 +615,11 @@ impl World {
                     // Dashing through a bolt leaves it flying.
                     if self.player.iframes == 0.0 {
                         s.life = 0.0;
+                        self.blame = Some(match (s.friendly, s.orbits) {
+                            (true, _) => Harm::OwnShot,
+                            (_, true) => Harm::LongShot,
+                            _ => Harm::Bolt,
+                        });
                         self.hurt(1, s.vx.signum() * 6.0, 7.0);
                     }
                 }
@@ -629,10 +642,10 @@ impl World {
     fn shot_vs_enemies(&mut self, s: &mut Shot, b: &CylAabb) {
         for n in 0..self.enemies.len() {
             let e = &self.enemies[n];
-            if e.hp <= 0.0 || s.hit.contains(&n) || !e.aabb(&self.stage.profile).overlaps(b) {
+            if e.hp <= 0.0 || s.hit.contains(&e.id) || !e.aabb(&self.stage.profile).overlaps(b) {
                 continue;
             }
-            s.hit.push(n);
+            s.hit.push(e.id);
             if e.blocks(s.vx) {
                 s.life = 0.0;
                 self.at(EventKind::Blocked, s.theta, s.y);
@@ -676,7 +689,7 @@ impl World {
 
     fn shot_vs_warden(&mut self, s: &mut Shot, b: &CylAabb) -> bool {
         /// Stands for the Warden in a shot's list of things already hit.
-        const WARDEN: usize = usize::MAX;
+        const WARDEN: u32 = u32::MAX;
         if s.hit.contains(&WARDEN) {
             return false;
         }
@@ -702,6 +715,7 @@ impl World {
         k.step((b.theta, b.y), r, dt, &mut deeds);
         let hit = k.hits(&me, r, dt);
         if let Some(side) = hit {
+            self.blame = Some(Harm::Warden);
             self.hurt(1, side * 7.0, 8.0);
         }
         self.warden_deeds(deeds);
@@ -720,25 +734,15 @@ impl World {
                 Deed::Bolt(dir) => {
                     let from = wrap_theta(theta + dir * 3.0 / r);
                     self.shots.push(Shot {
-                        theta: from,
-                        y: y + 0.95,
-                        prev: (from, y + 0.95),
-                        vx: dir * 12.5,
-                        vy: 0.0,
                         life: f32::MAX,
-                        damage: 1.0,
-                        friendly: false,
-                        pierce: false,
-                        color: [255, 96, 60],
                         orbits: true,
-                        swept: 0.0,
-                        volley: 0,
-                        hit: vec![],
+                        ..Shot::hostile((from, y + 0.95), (dir * 12.5, 0.0))
                     });
                 }
                 Deed::Summon(t) => {
-                    let wings = self.enemies.iter().filter(|e| e.is_adrift()).count();
-                    if wings < 2 {
+                    // Only those up here: one left behind far below is no help.
+                    let near = |e: &&Enemy| e.is_adrift() && (e.body.y - y).abs() < 14.0;
+                    if self.enemies.iter().filter(near).count() < 2 {
                         let spawn = EnemySpawn {
                             kind: EnemyKind::Gargoyle,
                             theta: t,
@@ -787,34 +791,20 @@ impl World {
                     Action::Wake => self.at(EventKind::Awake, theta, y),
                     Action::Telegraph => self.at(EventKind::Telegraph(kind), theta, y),
                     Action::Lunge => self.at(EventKind::Lunge, theta, y),
+                    Action::Tick => self.at(EventKind::Tick, theta, y),
                     Action::BeamOn => self.at(EventKind::Beam, theta, y),
                     Action::Shoot { vx, vy } => {
                         self.at(EventKind::EnemyShoot, theta, y);
-                        self.shots.push(Shot {
-                            theta,
-                            y,
-                            prev: (theta, y),
-                            vx,
-                            vy,
-                            life: 3.2,
-                            damage: 1.0,
-                            friendly: false,
-                            pierce: false,
-                            color: [255, 96, 60],
-                            orbits: false,
-                            swept: 0.0,
-                            volley: 0,
-                            hit: vec![],
-                        });
+                        self.shots.push(Shot::hostile((theta, y), (vx, vy)));
                     }
+                    other => self.perform(n, other),
                 }
             }
             if self.enemies[n].hits(&player, &self.stage.profile) {
                 let side = delta_theta(theta, player.theta).signum();
+                self.blame = Some(Harm::Foe(kind));
                 let struck = self.hurt(1, side * 8.0, 7.5);
-                if struck
-                    && kind == EnemyKind::Halberdier
-                    && self.loadout.has(Relic::ThornedPauldrons)
+                if struck && self.enemies[n].is_melee() && self.loadout.has(Relic::ThornedPauldrons)
                 {
                     self.wound(n, THORNS, -side * 6.0);
                 }
@@ -830,14 +820,32 @@ impl World {
             }
             e.hp > 0.0
         });
+        // Whatever a binder called up goes down with it, and earns nothing.
+        for b in fallen.iter().filter(|e| e.kind == EnemyKind::Binder) {
+            let mut bound = Vec::new();
+            self.enemies.retain(|e| {
+                let mine = e.craft.master == Some(b.id);
+                if mine {
+                    bound.push(e.clone());
+                }
+                !mine
+            });
+            for e in bound {
+                self.at(EventKind::Kill(e.kind), e.body.theta, e.body.centre_y());
+                self.drop_loot(&e);
+            }
+        }
         for e in fallen {
             self.slain += 1;
+            self.drop_loot(&e);
             self.hitstop = self.hitstop.max(0.075);
             self.at(EventKind::Kill(e.kind), e.body.theta, e.body.centre_y());
             if self.tech.has(Tech::DashReset) {
                 self.player.refill(&self.tech);
             }
             let dashed = self.player.is_dashing() || self.player.since_dash < DASH_KILL_WINDOW;
+            // There is no end to imps, so they must not be worth farming.
+            let dashed = dashed && e.craft.master.is_none();
             if dashed && self.loadout.has(Relic::VampiricOil) && self.hull < self.max_hull {
                 self.hull += 1;
                 self.emit(EventKind::Healed);
@@ -900,6 +908,7 @@ impl World {
                         swept: 0.0,
                         volley: 0,
                         hit: vec![],
+                        whined: false,
                     });
                 }
             }
@@ -1196,23 +1205,7 @@ mod tests {
 
     fn hostile(w: &World, dx: f32, y: f32, vx: f32) -> Shot {
         let r = play_radius(&w.stage.profile, 0.0);
-        let at = (w.player.body.theta + dx / r, y);
-        Shot {
-            theta: at.0,
-            y,
-            prev: at,
-            vx,
-            vy: 0.0,
-            life: 3.0,
-            damage: 1.0,
-            friendly: false,
-            pierce: false,
-            color: [0; 3],
-            orbits: false,
-            swept: 0.0,
-            volley: 0,
-            hit: vec![],
-        }
+        Shot::hostile((w.player.body.theta + dx / r, y), (vx, 0.0))
     }
 
     #[test]
@@ -1394,6 +1387,33 @@ mod tests {
             }
         }
         assert!(later > 0, "no stage has a second shrine to check");
+    }
+
+    #[test]
+    fn a_rail_goes_through_everyone_even_as_they_fall() {
+        let foes = [
+            (EnemyKind::Turret, 5.0, 0.0),
+            (EnemyKind::Turret, 5.9, 0.0),
+            (EnemyKind::Turret, 8.0, 0.0),
+        ];
+        let l = Loadout {
+            gun: Gun::CrossbowRailgun,
+            ..Default::default()
+        };
+        let mut w = arena(0, l, &foes);
+        // The first dies in passing, which moves the others down the list.
+        w.enemies[0].hp = 0.5;
+        w.player.facing = 1.0;
+        w.step(
+            &Intent {
+                shoot_held: true,
+                ..IDLE
+            },
+            SIM_DT,
+        );
+        run(&mut w, 0.4, IDLE);
+        assert_eq!(w.enemies.len(), 2);
+        assert!(w.enemies.iter().all(|e| e.hp < e.max_hp), "one was missed");
     }
 
     #[test]

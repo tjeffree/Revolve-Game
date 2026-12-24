@@ -281,6 +281,7 @@ fn write_atomic<T: Serialize>(dir: &Path, name: &str, value: &T) -> Result<(), S
 mod tests {
     use super::*;
     use crate::engine::input::Action;
+    use crate::engine::pad::{LayoutChoice, PadButton};
     use winit::keyboard::KeyCode;
 
     /// A unique folder under the system temp dir, removed when dropped.
@@ -325,6 +326,24 @@ mod tests {
         assert_eq!(s.audio.master, Audio::default().master);
         assert_eq!(s.display, Display::default());
         assert_eq!(s.controls, Bindings::default());
+    }
+
+    #[test]
+    fn a_setting_that_no_longer_exists_costs_nothing() {
+        // Builds up to 24 December 2026 let the D-pad turn the tower.
+        for old in ["Auto", "Turn", "Walk"] {
+            let dir = TempDir::new("dpad");
+            let text = format!(
+                "(audio: (master: 0.3), controller: (layout: Nintendo, dpad: {old}, \
+                 buttons: {{Jump: East, Dash: L1}}))"
+            );
+            std::fs::write(dir.0.join("settings.ron"), text).unwrap();
+            let s = Store::at(&dir.0).load_settings();
+            assert_eq!(s.audio.master, 0.3);
+            assert_eq!(s.controller.layout, LayoutChoice::Nintendo);
+            assert_eq!(s.controller.buttons[&Action::Jump], PadButton::East);
+            assert!(!dir.0.join("settings.ron.bad").exists());
+        }
     }
 
     #[test]

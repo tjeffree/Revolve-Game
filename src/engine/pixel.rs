@@ -51,6 +51,26 @@ impl Canvas {
             *p = [v as u8, (v + 2) as u8, (v + 9) as u8, 255];
         }
     }
+
+    /// Sink into smoke: hardly more than a shape.
+    pub fn shroud(&mut self) {
+        for p in self.px.iter_mut().filter(|p| p[3] > 0) {
+            let light = (p[0] as u32 + p[1] as u32 + p[2] as u32) / 3;
+            let v = 16 + light * 26 / 255;
+            *p = [v as u8, (v - 1) as u8, (v + 5) as u8, 255];
+        }
+    }
+
+    /// Lose `k` of the pixels in an ordered pattern, as if fading away.
+    pub fn dissolve(&mut self, k: f32) {
+        const ORDER: [u8; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+        let gone = (k.clamp(0.0, 1.0) * 16.0) as u8;
+        for (i, p) in self.px.iter_mut().enumerate() {
+            if ORDER[(i / self.w % 4) * 4 + i % self.w % 4] < gone {
+                *p = [0; 4];
+            }
+        }
+    }
 }
 
 pub fn add(a: P, b: P) -> P {

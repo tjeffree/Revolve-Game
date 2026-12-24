@@ -4,6 +4,7 @@
 //! anything it needs from them is queued as a [`HostCmd`].
 
 use crate::config::{DailyScore, Display, Progress, RunSave, Settings, Store};
+use crate::diary::Diary;
 use crate::engine::audio::{AudioEngine, Cue};
 use crate::engine::frame::FrameData;
 use crate::engine::input::{Action, Input};
@@ -11,13 +12,14 @@ use crate::engine::renderer::StageGeometry;
 use crate::engine::timestep::{FixedTimestep, SIM_DT};
 use crate::engine::ui::{Align, FontId, Rect, UiBatch};
 use crate::game::autopilot::Autopilot;
+use crate::game::enemies::{Enemy, LURE};
 use crate::game::ferry::{Beat, Ride};
 use crate::game::ghost::{self, Daily, Ghost};
 use crate::game::loadout::{Loadout, Offer};
 use crate::game::player::{Intent, MoveEvent, Tech, TechSet};
 use crate::game::props::Struck;
 use crate::game::scene::Scene;
-use crate::game::stage::{self, STAGE_COUNT, Stage};
+use crate::game::stage::{self, EnemyKind, EnemySpawn, STAGE_COUNT, Stage};
 use crate::game::stage_view::{self, StageView};
 use crate::game::warden::Deed;
 use crate::game::world::{Event, EventKind, Outcome, World};
@@ -187,6 +189,8 @@ pub struct App {
     /// Height at which the rival was last compared.
     marked: f32,
     daily: Daily,
+    /// Notes and pictures of this session, if it is a playtest.
+    pub diary: Option<Diary>,
     lore_turn: u64,
     pub commands: Vec<HostCmd>,
 }
@@ -251,6 +255,7 @@ impl App {
             ghosts: BTreeMap::new(),
             marked: 0.0,
             daily: Daily::on(options.day.unwrap_or_else(ghost::today)),
+            diary: None,
             lore_turn: 0,
             commands: Vec::new(),
             progress,
@@ -815,6 +820,10 @@ impl App {
             self.ui.rect(full, INK.alpha(k));
         }
         self.input.end_frame();
+        if let Some(d) = &mut self.diary {
+            let world = self.session.as_ref().map(|s| &s.world);
+            d.frame(self.machine.current(), world);
+        }
         frame
     }
 
@@ -1110,6 +1119,9 @@ impl App {
         for e in &events {
             sound(&mut self.audio, &s.world, e);
         }
+        if let Some(d) = &mut self.diary {
+            d.events(&s.world, &events);
+        }
         let reached = events
             .iter()
             .any(|e| e.kind == EventKind::Warden(Deed::Wake));
@@ -1394,6 +1406,17 @@ fn sound(audio: &mut AudioEngine, w: &World, e: &Event) {
         EventKind::Fizzle => (Cue::Crack, 0.3),
         EventKind::Shockwave(_) => (Cue::Slam, 1.0),
         EventKind::Healed | EventKind::ShrineTaken => (Cue::Shrine, 0.9),
+        EventKind::Smoke => (Cue::Burst, 0.5),
+        EventKind::Exposed => (Cue::Block, 0.7),
+        EventKind::Chant => (Cue::Bell, 0.35),
+        EventKind::Mended => (Cue::Shrine, 0.6),
+        EventKind::Broken => (Cue::Glass, 0.7),
+        EventKind::Judgement => (Cue::Slam, 0.6),
+        EventKind::Summoned => (Cue::Roar, 0.4),
+        EventKind::Snatched => (Cue::ChainOn, 0.6),
+        EventKind::Beat(3) => (Cue::Bell, 0.4),
+        EventKind::Beat(_) => (Cue::Step, 0.7),
+        EventKind::Tick => (Cue::UiMove, 0.35),
     };
     audio.play(cue, gain, pan);
 }
@@ -1549,6 +1572,33 @@ impl App {
                 ..Default::default()
             },
             ..Default::default()
+        }
+    }
+
+    /// Clear the tower and put chosen enemies near the player, to practise on.
+    pub fn send_for(&mut self, kinds: &[EnemyKind]) {
+        let Some(s) = &mut self.session else { return };
+        let w = &mut s.world;
+        let b = w.player.body;
+        let r = w.stage.profile.radius_at(b.y) + 1.25;
+        w.enemies.clear();
+        for (i, kind) in kinds.iter().enumerate() {
+            let (away, up) = match kind {
+                EnemyKind::Archer => (std::f32::consts::FRAC_PI_2 * r, 0.0),
+                EnemyKind::Binder | EnemyKind::Turret => (7.0, 1.6),
+                EnemyKind::Imp | EnemyKind::Gargoyle => (6.0, 3.0),
+                EnemyKind::FalseEmber => (5.0, 0.8),
+                _ => (6.5, 0.0),
+            };
+            let spawn = EnemySpawn {
+                kind: *kind,
+                theta: b.theta + (away + 1.6 * i as f32) / r,
+                y: b.y + up,
+                asleep: (*kind == EnemyKind::FalseEmber).then_some(LURE),
+            };
+            let (course, profile) = (&w.stage.course, &w.stage.profile);
+            let e = Enemy::spawn(&spawn, w.stage.index, course, profile);
+            w.enemies.push(e);
         }
     }
 

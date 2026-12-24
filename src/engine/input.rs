@@ -3,7 +3,7 @@
 //! Presses are latched until a simulation step consumes them, so a tap that
 //! falls between two 120 Hz steps (or during a slow frame) is never lost.
 
-use crate::engine::pad::{DpadUse, Layout, PadButton, PadSettings};
+use crate::engine::pad::{Layout, PadButton, PadSettings};
 use gilrs::{Axis, Button, EventType, Gilrs};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -177,10 +177,8 @@ pub struct Input {
     /// D-pad: left, right, down, up.
     dpad: [bool; 4],
     pad_stick: (f32, f32),
-    /// Right stick, which always turns the tower.
+    /// Right stick: the only thing on a controller that turns the tower.
     pad_turn: f32,
-    /// The left stick has been used, so the D-pad is free for turning.
-    has_stick: bool,
     /// Last button pressed this frame, for rebinding.
     pub last_pad: Option<PadButton>,
     /// Name of a controller that has just connected.
@@ -219,7 +217,6 @@ impl Input {
             dpad: [false; 4],
             pad_stick: (0.0, 0.0),
             pad_turn: 0.0,
-            has_stick: false,
             last_pad: None,
             connected: None,
             lost: false,
@@ -269,29 +266,14 @@ impl Input {
         match self.device {
             Device::Pad if direction => format!("{a:?}"),
             Device::Pad if matches!(a, Action::TurnLeft | Action::TurnRight) => {
-                let with = if self.dpad_turns() {
-                    "D-Pad"
-                } else {
-                    "Right Stick"
-                };
                 let way = if a == Action::TurnLeft {
                     "Left"
                 } else {
                     "Right"
                 };
-                format!("{with} {way}")
+                format!("Right Stick {way}")
             }
             _ => self.label(a),
-        }
-    }
-
-    /// Whether left and right on the D-pad turn the tower rather than walk.
-    /// Left to itself, that begins once the stick has been used for walking.
-    pub fn dpad_turns(&self) -> bool {
-        match self.pad.dpad {
-            DpadUse::Auto => self.has_stick,
-            DpadUse::Turn => true,
-            DpadUse::Walk => false,
         }
     }
 
@@ -427,13 +409,15 @@ impl Input {
                         Axis::LeftStickY => self.pad_stick.1 = v,
                         Axis::RightStickX => {
                             self.pad_turn = v;
+                            if v.abs() > STICK_ON {
+                                self.device = Device::Pad;
+                            }
                             continue;
                         }
                         _ => continue,
                     }
                     if v.abs() > STICK_ON {
                         self.device = Device::Pad;
-                        self.has_stick = true;
                     }
                     // Stick flicks navigate menus like D-pad presses.
                     let now = self.pad_stick;
@@ -493,12 +477,9 @@ impl Input {
             _ => false,
         };
         let layout = self.layout();
-        let turning = self.dpad_turns();
         let pad = match a {
-            Action::Left => self.dpad[0] && !turning,
-            Action::Right => self.dpad[1] && !turning,
-            Action::TurnLeft => self.dpad[0] && turning,
-            Action::TurnRight => self.dpad[1] && turning,
+            Action::Left => self.dpad[0],
+            Action::Right => self.dpad[1],
             Action::Down => self.dpad[2],
             Action::Up => self.dpad[3],
             _ => self
@@ -584,24 +565,15 @@ mod tests {
     }
 
     #[test]
-    fn the_dpad_walks_until_the_stick_does_then_turns_the_tower() {
+    fn the_dpad_always_walks_and_only_the_right_stick_turns() {
         let mut i = input();
         i.pad_direction(1, true);
         assert_eq!((i.axis().0, i.turn_axis()), (1.0, 0.0));
-        i.has_stick = true;
-        assert_eq!((i.axis().0, i.turn_axis()), (0.0, 1.0));
-        assert_eq!(i.cap(Action::TurnLeft), "D-Pad Left");
-        // Menus still move with it, whatever it does in play.
-        i.pad_direction(1, false);
-        i.clear_presses();
-        i.pad_direction(1, true);
-        assert!(i.take(Action::Right));
-        i.pad.dpad = DpadUse::Walk;
-        assert_eq!((i.axis().0, i.turn_axis()), (1.0, 0.0));
+        assert!(i.take(Action::Right), "and moves through menus");
         assert_eq!(i.cap(Action::TurnLeft), "Right Stick Left");
         i.pad_direction(1, false);
         i.pad_turn = -1.0;
-        assert_eq!(i.turn_axis(), -1.0);
+        assert_eq!((i.axis().0, i.turn_axis()), (0.0, -1.0));
         i.key(KeyCode::KeyR, ElementState::Pressed, false);
         assert_eq!(i.turn_axis(), 1.0, "keys win over an idle thumb");
     }

@@ -8,6 +8,9 @@ use crate::game::enemies::{Enemy, Mood};
 use crate::game::stage::EnemyKind;
 use std::f32::consts::{PI, TAU};
 
+mod classes;
+pub use classes::HEX;
+
 pub const CANVAS: (usize, usize) = (136, 112);
 pub const ORIGIN: (i32, i32) = (68, 86);
 
@@ -52,6 +55,14 @@ pub fn draw(c: &mut Canvas, e: &Enemy) {
         EnemyKind::Halberdier => halberdier(c, e),
         EnemyKind::Gargoyle => gargoyle(c, e),
         EnemyKind::Turret => turret(c, e),
+        EnemyKind::Sootcloak => classes::sootcloak(c, e),
+        EnemyKind::Votary => classes::votary(c, e),
+        EnemyKind::Binder => classes::binder(c, e),
+        EnemyKind::Imp => classes::imp(c, e),
+        EnemyKind::HollowWalker => classes::walker(c, e),
+        EnemyKind::Archer => classes::archer(c, e),
+        EnemyKind::Carillonneur => classes::carillonneur(c, e),
+        EnemyKind::FalseEmber => classes::false_ember(c, e),
     }
     c.finish(INK, 0.24);
     health(c, e);
@@ -66,6 +77,14 @@ fn health(c: &mut Canvas, e: &Enemy) {
         EnemyKind::Halberdier => 60,
         EnemyKind::Gargoyle => 44,
         EnemyKind::Turret => 50,
+        EnemyKind::Sootcloak => 52,
+        EnemyKind::Votary => 74,
+        EnemyKind::Binder => 70,
+        EnemyKind::Imp => 34,
+        EnemyKind::HollowWalker => 68,
+        EnemyKind::Archer => 60,
+        EnemyKind::Carillonneur => 48,
+        EnemyKind::FalseEmber => 32,
     };
     let w = 22;
     let full = ((e.hp / e.max_hp).clamp(0.0, 1.0) * w as f32).ceil() as i32;
@@ -503,6 +522,7 @@ fn turret(c: &mut Canvas, e: &Enemy) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::game::enemies::Act;
     use crate::game::platforms::Course;
     use crate::game::stage::EnemySpawn;
     use crate::math::cylindrical::TowerProfile;
@@ -511,11 +531,12 @@ mod tests {
         let course = Course::new(vec![], vec![], vec![]);
         let profile = TowerProfile::new(vec![(0.0, 12.0)]);
         let mut out = vec![];
-        for kind in [
+        let guards = [
             EnemyKind::Halberdier,
             EnemyKind::Gargoyle,
             EnemyKind::Turret,
-        ] {
+        ];
+        for kind in guards.into_iter().chain(classes::ALL) {
             let spawn = EnemySpawn {
                 kind,
                 theta: 1.0,
@@ -535,6 +556,21 @@ mod tests {
             ] {
                 let mut e = base.clone();
                 (e.mood, e.timer, e.clock) = (mood, timer, clock);
+                // Show off the trick each class is known for.
+                e.craft.act = match kind {
+                    EnemyKind::Sootcloak if timer == 0.25 => Act::Smoke,
+                    EnemyKind::Sootcloak => Act::Cut,
+                    EnemyKind::Votary if mood == Mood::Strike => Act::Litany,
+                    EnemyKind::Votary if timer == 0.25 => Act::Judge,
+                    EnemyKind::Binder if mood == Mood::Windup => Act::Bind,
+                    _ => Act::Main,
+                };
+                if kind == EnemyKind::Votary && mood == Mood::Strike {
+                    e.timer = 1.0;
+                }
+                if kind == EnemyKind::Imp && clock == 0.45 {
+                    e.craft.loot = Some(0);
+                }
                 e.aim = 1.2 + clock;
                 e.body.vx = if mood == Mood::Idle { 1.7 } else { 0.0 };
                 if mood == Mood::Recover {

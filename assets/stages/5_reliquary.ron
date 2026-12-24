@@ -23,6 +23,7 @@
     ),
     decor: (ribs: 12, rib_metal: true, cornice_every: 12.0, window: Glass, window_density: 0.62, pipes: 3, brass: true),
     mooring: Cathedral,
+    cast: [(Archer, 0.15), (Votary, 0.4), (Carillonneur, 0.3), (Binder, 0.4), (FalseEmber, 0.25)],
     warden: (
         name: "The Glass Warden", shape: Glass, hp: 130.0, pace: 1.06, turn: 0.52,
         moves: [(Volley, 2.4), (Sweep, 2.0), (Toll, 1.4), (Roost, 1.0)],

@@ -17,6 +17,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use glam::camera::rh::{proj, view};
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
 use winit::window::Window;
@@ -292,6 +293,10 @@ pub struct Renderer {
     sprites: DynBuffer,
     ribbons: DynBuffer,
     ui_inst: DynBuffer,
+    /// Where to save a picture of the next frame.
+    wanted: Option<PathBuf>,
+    /// A picture is still on its way back from the GPU.
+    copying: bool,
     pub adapter_name: String,
 }
 
@@ -524,7 +529,8 @@ fn present_mode(vsync: bool, caps: &wgpu::SurfaceCapabilities) -> wgpu::PresentM
 }
 
 impl Renderer {
-    pub fn for_window(window: Arc<Window>, vsync: bool) -> Result<Self, String> {
+    /// `watched` allows [`Self::snapshot`], where the system can do it.
+    pub fn for_window(window: Arc<Window>, vsync: bool, watched: bool) -> Result<Self, String> {
         let size = window.inner_size();
         let instance =
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
@@ -546,6 +552,9 @@ impl Renderer {
         config.format = format;
         config.present_mode = present_mode(vsync, &caps);
         config.desired_maximum_frame_latency = 1;
+        if watched {
+            config.usage |= caps.usages & wgpu::TextureUsages::COPY_SRC;
+        }
         let (device, queue) = Self::device(&adapter)?;
         surface.configure(&device, &config);
         let output = Output::Window {
@@ -768,6 +777,8 @@ impl Renderer {
 
         let targets = Self::targets(&device, &post_bgl, &linear, &post, size);
         Ok(Self {
+            wanted: None,
+            copying: false,
             cyl_inst: DynBuffer::new(&device, "cyl instances", 16 << 10),
             local_inst: DynBuffer::new(&device, "local instances", 128 << 10),
             sprites: DynBuffer::new(&device, "sprites", 64 << 10),
@@ -1491,7 +1502,21 @@ impl Renderer {
             pass.draw(0..4, 0..ui.quads.len() as u32);
         }
 
+        let shot = surface_tex
+            .as_ref()
+            .and_then(|t| self.copy_out(&mut enc, &t.texture));
         self.queue.submit([enc.finish()]);
+        if let Some(s) = shot {
+            s.save_when_ready();
+            self.copying = true;
+        }
+        if self.copying {
+            // Moves the copy along without waiting for it.
+            self.copying = !matches!(
+                self.device.poll(wgpu::PollType::Poll),
+                Ok(wgpu::PollStatus::QueueEmpty)
+            );
+        }
         if let Some(t) = surface_tex {
             if let Output::Window { window, .. } = &self.output {
                 window.pre_present_notify();
@@ -1499,6 +1524,49 @@ impl Renderer {
             self.queue.present(t);
         }
         true
+    }
+
+    /// Save the next frame shown in the window to `path`, at a modest size,
+    /// without holding anything up.
+    pub fn snapshot(&mut self, path: PathBuf) {
+        self.wanted = Some(path);
+    }
+
+    /// Copy the finished frame somewhere the CPU can read it.
+    fn copy_out(&mut self, enc: &mut wgpu::CommandEncoder, tex: &wgpu::Texture) -> Option<Shot> {
+        let path = self.wanted.take()?;
+        if !tex.usage().contains(wgpu::TextureUsages::COPY_SRC) {
+            log::warn!("this system does not allow pictures of the window");
+            return None;
+        }
+        let (w, h) = (tex.width(), tex.height());
+        let stride = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("snapshot"),
+            size: (stride * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        enc.copy_texture_to_buffer(
+            tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(stride),
+                    rows_per_image: None,
+                },
+            },
+            tex.size(),
+        );
+        let format = tex.format().remove_srgb_suffix();
+        Some(Shot {
+            buf,
+            size: (w, h),
+            stride,
+            swap: format == wgpu::TextureFormat::Bgra8Unorm,
+            path,
+        })
     }
 
     /// Read back the offscreen target as tightly packed RGBA8.
@@ -1541,6 +1609,60 @@ impl Renderer {
             .chunks(stride as usize)
             .flat_map(|row| row[..(w * 4) as usize].iter().copied())
             .collect())
+    }
+}
+
+/// A frame on its way from the GPU to a file.
+struct Shot {
+    buf: wgpu::Buffer,
+    size: (u32, u32),
+    stride: u32,
+    /// Blue comes first.
+    swap: bool,
+    path: PathBuf,
+}
+
+impl Shot {
+    fn save_when_ready(self) {
+        let buf = self.buf.clone();
+        buf.map_async(wgpu::MapMode::Read, .., move |ok| {
+            // Shrinking and packing take far longer than a frame.
+            if ok.is_ok() {
+                std::thread::spawn(move || {
+                    if let Err(e) = self.save() {
+                        log::warn!("picture not saved: {e}");
+                    }
+                });
+            }
+        });
+    }
+
+    fn save(&self) -> Result<(), String> {
+        let data = self.buf.get_mapped_range(..).map_err(|e| e.to_string())?;
+        let (w, h) = self.size;
+        // Average whole blocks, down to somewhere about 1280 across.
+        let k = ((w as f32 / 1280.0).round() as u32).max(1);
+        let (sw, sh) = (w / k, h / k);
+        let mut out = Vec::with_capacity((sw * sh * 4) as usize);
+        for y in 0..sh {
+            for x in 0..sw {
+                let mut sum = [0u32; 3];
+                for j in 0..k {
+                    for i in 0..k {
+                        let at = ((y * k + j) * self.stride + (x * k + i) * 4) as usize;
+                        for (c, s) in sum.iter_mut().enumerate() {
+                            *s += data[at + c] as u32;
+                        }
+                    }
+                }
+                let mut px = sum.map(|s| (s / (k * k)) as u8);
+                if self.swap {
+                    px.swap(0, 2);
+                }
+                out.extend([px[0], px[1], px[2], 255]);
+            }
+        }
+        save_png(&self.path, sw, sh, &out)
     }
 }
 

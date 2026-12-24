@@ -15,6 +15,7 @@ use crate::game::player::{MoveEvent, Player, RUN_SPEED};
 use crate::game::props::Struck;
 use crate::game::stage::{EnemyKind, Stage};
 use crate::game::stage_view::{StageView, world_at};
+use crate::game::troupe_view;
 use crate::game::warden::Deed;
 use crate::game::warden_view;
 use crate::game::world::{Event, EventKind, STRIKE_TIME, Strike, World};
@@ -730,6 +731,54 @@ impl Scene {
                 self.camera.add_shake(0.26);
                 self.aberration = self.aberration.max(0.07);
             }
+            EventKind::Smoke => {
+                fx.dust(at(-0.4), side * 5.0, 26, Vec3::splat(0.045));
+                fx.dust(at(0.4), side * 2.5, 14, Vec3::splat(0.06));
+            }
+            EventKind::Exposed => {
+                fx.ring(at(0.0), 0.4, 6.0, Vec3::new(0.8, 0.9, 1.1), 0.3);
+                fx.dust(at(-0.5), side * 3.0, 10, Vec3::splat(0.05));
+            }
+            EventKind::Chant => {
+                fx.ring(at(0.3), 3.2, -1.7, Vec3::new(1.6, 1.1, 0.5), 1.2);
+            }
+            EventKind::Mended => {
+                let gold = Vec3::new(1.0, 0.78, 0.42);
+                fx.ring(at(0.0), 0.4, 6.0, gold * 2.0, 0.4);
+                fx.sparks(at(-0.6), Vec3::Y, 24, 5.0, gold);
+                fx.flash(at(0.0), 1.5, gold * 1.8, 0.3);
+            }
+            EventKind::Broken => {
+                fx.sparks(at(0.3), Vec3::Y * 0.4, 34, 9.0, Vec3::new(1.0, 0.52, 0.48));
+                fx.flash(at(0.0), 1.0, Vec3::new(2.0, 1.3, 0.9), 0.14);
+                self.camera.add_shake(0.10);
+            }
+            EventKind::Judgement => {
+                let gold = Vec3::new(1.0, 0.80, 0.46);
+                fx.sparks(at(0.2), Vec3::Y, 30, 11.0, gold);
+                fx.ring(at(0.2), 0.4, 8.0, gold * 2.0, 0.26);
+                self.camera.add_shake(0.16);
+            }
+            EventKind::Summoned => {
+                let hex = troupe_view::colour(foes::HEX);
+                fx.ring(at(0.0), 1.8, -4.0, hex * 2.4, 0.4);
+                fx.sparks(at(0.0), Vec3::Y * 0.5, 26, 6.0, hex);
+                fx.dust(at(-0.4), side * 1.5, 10, Vec3::splat(0.05));
+            }
+            EventKind::Snatched => {
+                fx.sparks(at(0.0), Vec3::Y, 16, 5.0, Vec3::new(1.0, 0.5, 0.2));
+            }
+            EventKind::Beat(k) => {
+                let last = if k == 3 { 2.4 } else { 0.8 };
+                fx.ring(
+                    at(0.6),
+                    0.4,
+                    3.0 + 3.0 * last,
+                    Vec3::new(1.0, 0.6, 0.3) * last,
+                    0.3,
+                );
+            }
+            EventKind::Tick => {}
             EventKind::EnemyShoot => fx.flash(at(0.0), 0.8, Vec3::new(2.0, 0.7, 0.3), 0.14),
             EventKind::Telegraph(_) => {
                 fx.ring(at(0.0), 0.95, -2.2, Vec3::new(1.5, 0.75, 0.25), 0.34);
@@ -842,6 +891,7 @@ impl Scene {
         }
         self.draw_shrines(w, &mut f);
         self.draw_enemies(w, alpha, &mut f);
+        troupe_view::draw(w, self.time, &mut f);
         self.draw_shots(w, alpha, &mut f);
 
         let p = &w.player;
@@ -1086,7 +1136,12 @@ impl Scene {
     /// Lightning: a tightening thread of light, then the bolt.
     fn draw_strike(&self, stage: &Stage, s: &Strike, f: &mut FrameData) {
         let at = |y: f32| world_at(&stage.profile, s.theta, y, PLAY_OFFSET + 0.2);
-        let c = Vec3::new(0.65, 0.82, 1.0);
+        let holy = s.by.is_some();
+        let c = if holy {
+            Vec3::new(1.0, 0.74, 0.38)
+        } else {
+            Vec3::new(0.65, 0.82, 1.0)
+        };
         let k = (s.t / STRIKE_TIME).min(1.0);
         if s.t < STRIKE_TIME {
             let pulse = 0.6 + 0.4 * (self.time * (10.0 + 30.0 * k)).sin();
@@ -1099,6 +1154,19 @@ impl Scene {
                 lerp(1.6, 0.5, k),
                 (c * 1.4 * pulse).extend(0.0),
             ));
+            return;
+        }
+        if holy {
+            // Straight down, and gone.
+            let k = 1.0 - ((s.t - STRIKE_TIME) / 0.22).min(1.0);
+            f.beam(
+                RibbonKind::Beam,
+                at(s.y),
+                at(s.y + 14.0),
+                0.75 * k,
+                (c * 2.6).extend(1.0),
+            );
+            f.light(at(s.y + 1.0), 9.0, c * 12.0 * k);
             return;
         }
         let mut rng = Rng::new((self.time * 40.0) as u64);
@@ -1117,7 +1185,9 @@ impl Scene {
         for e in &w.enemies {
             let theta = lerp_theta(e.prev.0, e.body.theta, alpha);
             let y = lerp(e.prev.1, e.body.y, alpha);
-            if (y - self.camera.y).abs() > 13.0 {
+            // Gone into its own smoke, or not showing itself for what it is.
+            let away = (y - self.camera.y).abs() > 13.0;
+            if away || e.is_lure() || e.craft.veil > 0.94 {
                 continue;
             }
             let ((cw, ch), (ox, oy)) = (foes::CANVAS, foes::ORIGIN);
@@ -1129,28 +1199,46 @@ impl Scene {
             if asleep {
                 canvas.petrify();
             }
-            let off = if e.kind == EnemyKind::Turret || asleep {
+            canvas.dissolve(e.craft.veil);
+            let fixed = matches!(
+                e.kind,
+                EnemyKind::Turret | EnemyKind::Binder | EnemyKind::Archer
+            );
+            // A walker goes through the wall, and leans out of it to strike.
+            let within = e.kind == EnemyKind::HollowWalker && e.mood == Mood::Idle;
+            let off = if fixed || asleep || within {
                 0.75
             } else {
                 PLAY_OFFSET
             };
+            // Smoke hides any guard but for its shape and its eyes.
+            let dim = e.craft.told.smoke && e.kind != EnemyKind::Sootcloak;
+            if dim {
+                canvas.shroud();
+            }
             let pos = world_at(&stage.profile, theta, y, off);
             f.actors.push(Actor {
                 canvas: Arc::new(canvas),
                 pos,
                 pixel: hero::PIXEL,
-                flash: e.flash * 0.8,
-                lift: if e.kind == EnemyKind::Turret {
-                    0.0
-                } else {
-                    PASS_LIFT
+                flash: match (dim, within) {
+                    (true, _) => 0.0,
+                    (_, true) if e.flash == 0.0 => -0.40,
+                    _ => e.flash * 0.8,
                 },
+                lift: if fixed || dim { 0.0 } else { PASS_LIFT },
                 ghost: None,
             });
-            if asleep {
+            if asleep || dim {
                 continue;
             }
-            let hot = Vec3::new(1.0, 0.52, 0.18);
+            let hot = match e.kind {
+                EnemyKind::Votary => Vec3::new(1.0, 0.62, 0.40),
+                EnemyKind::Binder => troupe_view::colour(foes::HEX) * 1.4,
+                EnemyKind::HollowWalker => Vec3::new(0.30, 0.50, 1.0),
+                EnemyKind::Sootcloak => Vec3::new(0.35, 0.40, 0.50),
+                _ => Vec3::new(1.0, 0.52, 0.18),
+            };
             let centre = pos + Vec3::Y * e.body.height * 0.5;
             f.light(
                 centre + radial(theta) * 0.9,

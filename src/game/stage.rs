@@ -10,6 +10,7 @@
 use crate::engine::frame::Palette;
 use crate::game::architecture::{Decor, Masonry};
 use crate::game::autopilot;
+use crate::game::cast::cast;
 use crate::game::features::{Builder, Drum, Hoist, TowerFeature};
 use crate::game::horizon::{HorizonTower, SkyDef, TowerSilhouette};
 use crate::game::physics::play_radius;
@@ -141,6 +142,33 @@ pub enum EnemyKind {
     Halberdier,
     Gargoyle,
     Turret,
+    /// Rogue: a chimney sweep who fights out of a cloud of soot.
+    Sootcloak,
+    /// Paladin: a knight with a lit shrine for a breastplate.
+    Votary,
+    /// Warlock, and the two things it can call up.
+    Binder,
+    Imp,
+    HollowWalker,
+    /// Ranger: shoots the long way round the tower.
+    Archer,
+    /// Bard: makes the other guards strike together.
+    Carillonneur,
+    /// Mimic: a hull repair with teeth.
+    FalseEmber,
+}
+
+impl EnemyKind {
+    /// Posted on a ledge, which it paces and never leaves.
+    pub fn walks(self) -> bool {
+        matches!(
+            self,
+            EnemyKind::Halberdier
+                | EnemyKind::Sootcloak
+                | EnemyKind::Votary
+                | EnemyKind::Carillonneur
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
@@ -258,6 +286,10 @@ pub struct StageDef {
     pub masonry: Masonry,
     #[serde(default)]
     pub sky: SkyDef,
+    /// Classes that take over some of the generated posts, and the share of
+    /// the suitable ones that each takes.
+    #[serde(default)]
+    pub cast: Vec<(EnemyKind, f32)>,
     /// Sister tower whose chain is moored at the first floor.
     #[serde(default)]
     pub mooring: Option<TowerSilhouette>,
@@ -663,6 +695,8 @@ pub fn expand(index: usize, def: &StageDef, seed: u64) -> Stage {
     let mut shrines = vec![];
     let mut mooring = None;
     let mut gate = 0.0;
+    // Posts that casting may hand to somebody else.
+    let mut open: Vec<usize> = vec![];
     b.terrace(0.0, Hatch::None);
     let mut floor = 0.0;
     for (i, s) in def.sections.iter().enumerate() {
@@ -702,7 +736,9 @@ pub fn expand(index: usize, def: &StageDef, seed: u64) -> Stage {
             }
             Section::Procedural(band) => {
                 let mix = seed.wrapping_mul(0x9E37_79B9).wrapping_add(i as u64 * 131);
+                let from = b.spawns.len();
                 generate(&mut b, band, floor, s.top, Rng::new(band.seed ^ mix));
+                open.extend(from..b.spawns.len());
             }
         }
         // Where the critical path meets the terrace.
@@ -731,7 +767,8 @@ pub fn expand(index: usize, def: &StageDef, seed: u64) -> Stage {
         Some(Quirk::Lean(a)) => course.lean = a,
         _ => {}
     }
-    let (spawns, torches) = (b.spawns, b.torches);
+    let (mut spawns, torches) = (b.spawns, b.torches);
+    cast(def, seed, &profile, &mut course, &mut spawns, &open);
     let (drums, hoists) = (b.drums, b.hoists);
     Stage {
         index,
@@ -1006,6 +1043,8 @@ fn populate(
             EnemyKind::Halberdier => (0.0, 0.0),
             EnemyKind::Gargoyle => (rng.range(-3.0, 3.0), rng.range(2.6, 3.8)),
             EnemyKind::Turret => (rng.sign() * rng.range(4.0, 7.0), rng.range(1.5, 3.5)),
+            // Cast later, never drawn here.
+            _ => (0.0, 0.0),
         };
         b.spawns.push(EnemySpawn {
             kind,

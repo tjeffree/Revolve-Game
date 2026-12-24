@@ -23,6 +23,7 @@
     ),
     decor: (ribs: 9, rib_metal: true, cornice_every: 13.0, window: Slit, window_density: 0.62, pipes: 5, brass: false),
     mooring: CrownNeedle,
+    cast: [(Archer, 0.15), (Votary, 0.4), (Sootcloak, 0.4), (Binder, 0.4), (FalseEmber, 0.25)],
     warden: (
         name: "The Crown Warden", shape: Crown, hp: 160.0, pace: 1.12, turn: 0.56,
         moves: [(Slam, 1.6), (Sweep, 1.5), (Charge, 1.5), (Toll, 1.4), (Volley, 1.4), (Rubble, 1.0)],

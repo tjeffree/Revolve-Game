@@ -40,7 +40,8 @@ Verification:
   --headless             render offscreen, without a window, audio or saves
   --smoke-frames N       exit after N frames
   --scene NAME           title, strata, settings[1-3], loading, play, pause,
-                         death, clear, shrine, mooring, tower, daily
+                         death, clear, shrine, mooring, ride, arrive, tower,
+                         daily
   --size WxH             render size
   --screenshot FILE      save the last headless frame as a PNG
 ";
@@ -98,6 +99,8 @@ impl Cli {
                         "clear" => Shot::Clear,
                         "shrine" => Shot::Shrine,
                         "mooring" => Shot::Mooring,
+                        "ride" => Shot::Ride,
+                        "arrive" => Shot::Arrive,
                         "tower" => Shot::Tower,
                         "daily" => Shot::Daily,
                         other => return Err(format!("unknown scene '{other}'")),

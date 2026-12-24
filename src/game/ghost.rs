@@ -223,7 +223,9 @@ impl Daily {
         let mut l = Loadout::default();
         let mut rng = Rng::new(self.seed ^ 0x6EA2);
         for _ in 0..2 {
-            for o in Offer::roll(&mut rng, &l, tech).into_iter().take(2) {
+            let mut line = Offer::deal(&mut rng, tech);
+            line.retain(|o| !self.has(Twist::Seized) || !o.needs_turning());
+            for o in Offer::pick(&line, &l).into_iter().take(2) {
                 l.take(o);
             }
         }
@@ -353,6 +355,34 @@ mod tests {
             assert_eq!(before, after, "{}: {:?}", date(day), d.twists);
         }
         assert_eq!(seen, [true; 3], "every such twist was tried");
+    }
+
+    #[test]
+    fn a_seized_tower_never_deals_in_turning() {
+        let mut seized = 0;
+        for day in 20_802..20_922 {
+            let d = Daily::on(day);
+            let tech = tech_through(d.stratum);
+            let stage = crate::game::stage::expand(d.stratum, &stage_def(d.stratum), d.seed);
+            let mut w = World::new(stage, tech.clone(), d.loadout(&tech));
+            d.equip(&mut w);
+            if !d.has(Twist::Seized) {
+                continue;
+            }
+            seized += 1;
+            assert!(
+                !w.loadout
+                    .relics
+                    .iter()
+                    .any(|r| Offer::Relic(*r).needs_turning())
+            );
+            for i in 0..w.shrines.len() {
+                let o = w.offers(i);
+                assert_eq!(o.len(), 3);
+                assert!(!o.iter().any(|o| o.needs_turning()), "{}", date(day));
+            }
+        }
+        assert!(seized > 20, "only {seized} seized days");
     }
 
     /// Two months of dailies, each climbed under its own twists.

@@ -114,6 +114,7 @@ repeating the climb.
 | `--stage 3 --at 40` | Practise stratum III from 40 m up; your save is untouched |
 | `--stage 3 --at 103.9` | Go straight to its Warden (use the height of its top floor) |
 | `--stage 3 --scene tower` | Visit its sister tower |
+| `--stage 3 --scene ride` | Watch the ride there |
 | `--scene daily --day 20811` | The daily tower of a given day, counted from 1970 |
 | `--autoplay` | Watch the built-in climber |
 | `--dev` | F1-F7 toggle movement tech, F8 repairs, F9 clears |
@@ -139,6 +140,7 @@ src/game/architecture.rs  shape and skin of the wall, breaches, wreckage
 src/game/horizon.rs    sister towers, traffic, weather, moonlight
 src/game/warden.rs     how the Wardens fight; `warden_view.rs` draws them
 src/game/ghost.rs      ghosts, the daily tower and its twists
+src/game/ferry.rs      the chain ride to and from a sister tower
 src/game/autopilot.rs  the climbing bot that proves stages can be finished
 src/ui/                menus, HUD, loading, settings and shrine screens
 assets/shaders/        WGSL

@@ -931,11 +931,12 @@ impl World {
         })
     }
 
-    /// Accept an offer (or repairs, when `None`) from shrine `i`.
     /// What shrine `i` has for the hunter as they are equipped now: never
-    /// anything they already carry, wherever they found it.
+    /// anything they already carry, nor anything that could not work.
     pub fn offers(&self, i: usize) -> Vec<Offer> {
-        Offer::pick(&self.shrines[i].line, &self.loadout)
+        let mut line = self.shrines[i].line.clone();
+        line.retain(|o| self.wind > 0.0 || !o.needs_turning());
+        Offer::pick(&line, &self.loadout)
     }
 
     /// Bring hull and wind into line with what is carried. Extra plates come
@@ -947,6 +948,7 @@ impl World {
         self.player.max_torque = self.loadout.torque() * self.wind;
     }
 
+    /// Accept an offer (or repairs, when `None`) from shrine `i`.
     pub fn commune(&mut self, i: usize, offer: Option<Offer>) {
         if self.shrines[i].used {
             return;

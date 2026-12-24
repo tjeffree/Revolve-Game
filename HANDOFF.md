@@ -5,7 +5,7 @@
 - Everything in the 23 December handoff is finished and in `src/`.
 - `revolve_architectural_dynamic_level_design_spec.md` has been built. What differs from it, or is missing, is listed below.
 - Six more features were then added at the user's request (see "Making it its own game").
-- 285 tests: 280 pass, 5 are optional diagnostics that only run on request. Clippy is clean. `target/release/revolve.exe` is current.
+- 288 tests: 283 pass, 5 are optional diagnostics that only run on request. Clippy is clean. `target/release/revolve.exe` is current.
 - The user's save (`%APPDATA%\Revolve`) loads, and holds their climb at the foot of stratum III. It gained `learned: [Dash]` at 08:57 on 24 December. Only hand play on a real save writes that, so the user probably tried that morning's first build, which had the platform work but not the level spec.
 - **Neither the level spec nor the six features have been played by hand, as far as is known.** Their difficulty has only been judged by the bot.
 
@@ -37,6 +37,8 @@ Two old bugs came to light on the way and are fixed: respawning on the very lip 
 - **Shrines never offer what is already carried.** Each shrine holds its whole pool in a fixed order (`Offer::deal`) and shows the first three the player lacks at that moment (`World::offers`).
 - **Down alone slams in mid-air.** `Player::pull_down` wants a fresh, mostly downward press, so holding down through a grate does not count. A dash breaks out of a slam, because down also aims the eight-way dash.
 - **Flickering ledge ends are fixed.** Parts that shared a plane fought over which was in front: 4,229 pairs of faces across the twelve towers. `MeshBuilder::settle` now grows a new part by 6 to 13 mm wherever it would share a plane with one already placed, and `StageGeometry::start`/`add` pass that knowledge between chunks. The test `no_two_surfaces_share_a_plane` checks every tower. It cannot see props made of separate boxes (`geo.props`, `FrameData::parts`), so keep those from being flush by hand.
+- **The chain ride is animated.** `ferry.rs` is the whole performance as a pure function of time: crouch, leap, grab, haul, and the arrival in reverse at the far end and again back home. `Scene::travel` plays it and `HeroPose::trail` is the pose. The climb is frozen meanwhile, so moving platforms and guards stand still. `--scene ride` and `--scene arrive` show it.
+- A Seized Tower no longer deals the Millstone Key, at its shrines or in the day's gear (`Offer::needs_turning`).
 - Found on the way: any shrine gift used to cancel the daily's Brittle Hull, Seized and Overwound twists. `World::refit` now respects them.
 
 ## The level design spec
@@ -76,4 +78,4 @@ Every section is represented. The parts worth knowing:
 - **The real save:** set `REVOLVE_DATA_DIR` to a scratch folder for windowed runs. `--headless`, `--stage` and `--scene` never write to it.
 - **If the game is running,** the release build cannot replace the exe. It also reads `assets/stages/*.ron` live.
 - **Blocked commands:** `rm -rf` and `wget`, among others, are denied by the user's settings.
-- **Git:** `main`, local only. The first commit is the game as it stood on 23 December and the second is the level spec. `wip/` is ignored: it holds an old exe and a copy of the user's save, and `wip/solid-platforms/` is already merged.
+- **Git:** `main`, local only. The first commit is the game as it stood on 23 December, the second is the level spec, and the third is the six features and the first round of fixes. `wip/` is ignored: it holds an old exe and a copy of the user's save, and `wip/solid-platforms/` is already merged.

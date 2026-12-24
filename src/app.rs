@@ -11,6 +11,7 @@ use crate::engine::renderer::StageGeometry;
 use crate::engine::timestep::{FixedTimestep, SIM_DT};
 use crate::engine::ui::{Align, FontId, Rect, UiBatch};
 use crate::game::autopilot::Autopilot;
+use crate::game::ferry::{Beat, Ride};
 use crate::game::ghost::{self, Daily, Ghost};
 use crate::game::loadout::{Loadout, Offer};
 use crate::game::player::{Intent, MoveEvent, Tech, TechSet};
@@ -122,8 +123,19 @@ const FADE_TIME: f32 = 0.32;
 const MIN_LOADING: f32 = 2.6;
 /// Beat between the end of a climb and its summary.
 const OUTCOME_DELAY: f32 = 1.25;
-/// Seconds spent swinging out along a chain before the world fades.
-const FERRY_TIME: f32 = 1.5;
+
+impl Session {
+    /// Leap for the chain, from wherever the hunter is standing by it.
+    fn set_sail(&mut self) {
+        let (b, stage) = (self.world.player.body, &self.world.stage);
+        if let Some(m) = stage.mooring {
+            let radius = stage.profile.radius_at(m.y);
+            let dock = (m.theta, m.y);
+            self.scene.board(Ride::out(dock, (b.theta, b.y), radius));
+        }
+    }
+}
+
 /// How long the gap to a ghost stays on screen.
 const GAP_SHOWN: f32 = 2.6;
 /// Root note of each stratum's score, in Hz.
@@ -166,8 +178,7 @@ pub struct App {
     /// The climb left behind while visiting a sister tower.
     parked: Option<World>,
     prize: Option<Prize>,
-    /// Riding out along the chain, for this many seconds.
-    ferry: Option<f32>,
+
     /// This climb as it happens, and the one it is up against.
     tape: Ghost,
     rival: Option<Ghost>,
@@ -234,7 +245,7 @@ impl App {
             venture: Venture::Climb,
             parked: None,
             prize: None,
-            ferry: None,
+
             tape: Ghost::default(),
             rival: None,
             ghosts: BTreeMap::new(),
@@ -453,7 +464,6 @@ impl App {
                 w
             }
         };
-        self.ferry = None;
         self.communing = None;
         if let Goal::Play(v) = goal
             && v != Venture::Sister
@@ -471,7 +481,17 @@ impl App {
         }
         world.events.clear();
         let b = world.player.body;
-        let scene = Scene::new(l.view, &world.stage, b.theta, b.y);
+        let mut scene = Scene::new(l.view, &world.stage, b.theta, b.y);
+        // Trips to and from a sister tower come in along the chain.
+        let dock = match goal {
+            Goal::Play(Venture::Sister) => Some((b.theta, b.y)),
+            Goal::Return => world.stage.mooring.map(|m| (m.theta, m.y)),
+            _ => None,
+        };
+        if let Some(d) = dock {
+            let radius = world.stage.profile.radius_at(d.1);
+            scene.board(Ride::home(d, (b.theta, b.y), radius));
+        }
         self.hud = Hud::new(&world);
         self.audio.music(ROOTS[index], 0.15);
         self.clock.reset();
@@ -635,7 +655,7 @@ impl App {
         self.menu.open(0);
         self.strata_open = false;
         self.bot = None;
-        (self.parked, self.prize, self.ferry) = (None, None, None);
+        (self.parked, self.prize) = (None, None);
         self.venture = Venture::Climb;
         self.daily = Daily::on(self.options.day.unwrap_or_else(ghost::today));
         self.audio.music(ROOTS[self.current.0], 0.12);
@@ -1021,8 +1041,12 @@ impl App {
         if self.communing.is_some() {
             return self.commune(dt, aspect);
         }
-        if self.ferry.is_some() {
-            return self.ride_out(dt, aspect);
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.scene.ride.is_some())
+        {
+            return self.ride(dt, aspect);
         }
         if self.input.take(Action::Pause) && self.pending.is_none() && self.outcome_timer == 0.0 {
             self.pause();
@@ -1053,8 +1077,7 @@ impl App {
                     && self.venture == Venture::Climb
                     && s.world.mooring_in_reach()
                 {
-                    self.ferry = Some(0.0);
-                    self.audio.play(Cue::ChainOn, 1.0, 0.0);
+                    s.set_sail();
                     break;
                 }
                 s.world.step(&i, SIM_DT);
@@ -1132,18 +1155,35 @@ impl App {
         frame
     }
 
-    /// Swinging out along the chain toward a sister tower.
-    fn ride_out(&mut self, dt: f32, aspect: f32) -> FrameData {
-        let t = self.ferry.unwrap_or(0.0) + dt;
-        self.ferry = Some(t);
+    /// On the chain, to a sister tower or back. The climb stands still.
+    fn ride(&mut self, dt: f32, aspect: f32) -> FrameData {
         let Some(s) = &mut self.session else {
             return FrameData::default();
         };
-        s.scene.ferry = (t / FERRY_TIME).min(1.0);
-        s.scene.update(&s.world, &[], 1.0, dt);
+        for b in s.scene.travel(&s.world, dt) {
+            let (cue, gain) = match b {
+                Beat::Leap => (Cue::Jump, 0.8),
+                Beat::Grab => (Cue::ChainOn, 1.0),
+                Beat::Haul => (Cue::Gears, 0.6),
+                Beat::Link => (Cue::ChainOn, 0.22),
+                Beat::Release => (Cue::ChainOff, 0.8),
+                Beat::Land => (Cue::Land, 0.9),
+            };
+            self.audio.play(cue, gain, 0.0);
+        }
         let frame = s.scene.draw(&s.world, 1.0, aspect);
         self.input.clear_presses();
-        if t > FERRY_TIME || self.options.headless {
+        let (over, inbound) = match &s.scene.ride {
+            Some(r) => (r.is_over(), r.inbound),
+            None => (false, false),
+        };
+        if over && inbound {
+            // Touchdown: the hunter is the player's again.
+            s.scene.ride = None;
+            s.world.player.facing = 1.0;
+            s.world.player.squash = 0.8;
+            self.clock.reset();
+        } else if over {
             self.request(Pending::Load {
                 stratum: self.current.0,
                 seed: self.fresh_seed(),
@@ -1372,6 +1412,9 @@ pub enum Shot {
     Shrine,
     /// On the first floor, beside the chain ferry.
     Mooring,
+    /// On the chain, going out and coming in.
+    Ride,
+    Arrive,
     /// In the sister tower itself.
     Tower,
     Daily,
@@ -1423,12 +1466,14 @@ impl App {
             | Shot::Clear
             | Shot::Shrine
             | Shot::Mooring
+            | Shot::Ride
+            | Shot::Arrive
             | Shot::Tower => {
                 let seed = self.fresh_seed();
                 self.begin_climb(RunSave::fresh(stratum, seed));
                 self.settle(GameState::Playing);
                 match shot {
-                    Shot::Mooring | Shot::Tower => {
+                    Shot::Mooring | Shot::Ride | Shot::Arrive | Shot::Tower => {
                         if let Some(s) = &mut self.session
                             && let Some(m) = s.world.stage.mooring
                         {
@@ -1436,10 +1481,17 @@ impl App {
                             s.world.enemies.clear();
                         }
                         run(self, 60);
-                        if shot == Shot::Tower {
-                            self.ferry = Some(0.0);
-                            run(self, 100);
+                        if shot != Shot::Mooring
+                            && let Some(s) = &mut self.session
+                        {
+                            s.set_sail();
+                        }
+                        if matches!(shot, Shot::Arrive | Shot::Tower) {
+                            self.settle(GameState::Loading);
                             self.settle(GameState::Playing);
+                        }
+                        if shot == Shot::Tower {
+                            run(self, 150);
                         }
                     }
                     Shot::Shrine => {
@@ -1759,6 +1811,10 @@ mod tests {
             &mut self.0.session.as_mut().unwrap().world
         }
 
+        fn riding(&self) -> bool {
+            self.0.session.as_ref().unwrap().scene.ride.is_some()
+        }
+
         /// Pretend to climb for `secs`, then take the gate.
         fn finish_climb(&mut self, secs: f32) {
             for i in 0..(secs * 15.0) as u32 {
@@ -1872,9 +1928,19 @@ mod tests {
             assert!(r.world_mut().mooring_in_reach());
             let (at, time) = (r.world_mut().player.body, r.world_mut().time);
             r.tap(KeyCode::KeyE);
-            r.frames(4);
+            assert!(r.riding());
+            r.until(GameState::Loading);
             r.until(GameState::Playing);
             assert_eq!(r.0.venture, Venture::Sister);
+            // Nothing happens to the hunter until they are down.
+            let start = r.world_mut().player.body;
+            while r.riding() {
+                assert_eq!(r.world_mut().time, 0.0);
+                r.frames(1);
+            }
+            assert_eq!(r.world_mut().player.body.y, start.y);
+            r.frames(3);
+            assert!(r.world_mut().player.ground.is_some());
             let name = stage::tower_def(2).name;
             assert_eq!(r.world_mut().stage.def.name, name);
             r.world_mut()
@@ -1883,6 +1949,9 @@ mod tests {
             r.world_mut().outcome = Some(if won { Outcome::Cleared } else { Outcome::Died });
             r.frames(4);
             r.until(GameState::Playing);
+            while r.riding() {
+                r.frames(1);
+            }
             let v = r.0.venture;
             let w = r.world_mut();
             assert_eq!((v, w.stage.index), (Venture::Climb, 2));

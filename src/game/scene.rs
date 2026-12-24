@@ -6,13 +6,14 @@ use crate::engine::frame::{Actor, FrameData, Palette, PostParams, RibbonKind, Sp
 use crate::engine::particles::{Particle, Particles};
 use crate::engine::pixel::Canvas;
 use crate::game::enemies::{Mood, TURRET_BEAM};
+use crate::game::ferry::{self, Beat, CHAIN_END, Ride, Rider};
 use crate::game::ghost::Moment;
 use crate::game::hero::{self, HERO_GLOW, HeroPose};
 use crate::game::horizon::{self, Weather};
 use crate::game::physics::PLAY_OFFSET;
 use crate::game::player::{MoveEvent, Player, RUN_SPEED};
 use crate::game::props::Struck;
-use crate::game::stage::{EnemyKind, Mooring, Stage};
+use crate::game::stage::{EnemyKind, Stage};
 use crate::game::stage_view::{StageView, world_at};
 use crate::game::warden::Deed;
 use crate::game::warden_view;
@@ -104,8 +105,10 @@ pub struct Scene {
     turn: f32,
     /// Where the ghost being raced is now.
     pub rival: Option<Moment>,
-    /// 0..1: how far out along the chain ferry the hunter is.
-    pub ferry: f32,
+    /// The chain ferry, while the hunter is on it.
+    pub ride: Option<Ride>,
+    /// Where a chain is moored, on a tower that was reached by one.
+    dock: Option<(f32, f32)>,
 }
 
 /// Smoothly interpolated player position for this frame.
@@ -136,20 +139,130 @@ impl Scene {
             ember_debt: 0.0,
             turn: stage.course.turn,
             rival: None,
-            ferry: 0.0,
+            ride: None,
+            dock: None,
         }
+    }
+
+    /// Put the hunter on the chain, coming or going.
+    pub fn board(&mut self, ride: Ride) {
+        self.dock = Some(ride.dock);
+        if ride.inbound {
+            let (theta, y, zoom) = ride.view();
+            self.camera.zoom = zoom;
+            self.camera.snap_to(&CameraTarget {
+                theta,
+                y,
+                vx: 0.0,
+                vy: 0.0,
+                grounded: true,
+                radius: self.camera.radius,
+            });
+        }
+        self.ride = Some(ride);
+    }
+
+    /// Advance a ride by one rendered frame, in place of [`Self::update`].
+    pub fn travel(&mut self, w: &World, dt: f32) -> Vec<Beat> {
+        let Some(mut ride) = self.ride.take() else {
+            return Vec::new();
+        };
+        let profile = &w.stage.profile;
+        self.tick(w, dt);
+        let place = |r: &Rider| world_at(profile, r.feet.theta, r.feet.y, r.feet.r_offset);
+        let last = place(&ride.rider());
+        let beats = ride.step(dt);
+        let r = ride.rider();
+        let feet = place(&r);
+        let vel = (feet - last) / dt.max(1e-4);
+        let side = tangent(r.feet.theta) * r.facing;
+        let (ahead, hand) = (vel.normalize_or(side), feet + self.hand(&r));
+
+        let fx = &mut self.particles;
+        let (grey, hot) = (Vec3::new(0.20, 0.19, 0.19), Vec3::new(1.0, 0.7, 0.35));
+        for b in &beats {
+            match b {
+                Beat::Leap => fx.dust(feet, side * 1.6, 8, grey),
+                Beat::Grab => {
+                    fx.sparks(hand, Vec3::Y * -0.4, 20, 6.0, hot);
+                    fx.flash(hand, 0.7, w.stage.palette.accent2 * 2.0, 0.18);
+                    self.camera.add_shake(0.10);
+                }
+                Beat::Haul => {
+                    fx.sparks(hand, -side, 16, 7.0, hot);
+                    self.camera.add_shake(0.14);
+                }
+                // The pulley spits as it runs.
+                Beat::Link => fx.sparks(hand, ahead * -0.9, 5, 6.0, hot),
+                Beat::Release => fx.sparks(hand, Vec3::Y * -0.3, 8, 4.0, hot),
+                Beat::Land => {
+                    fx.dust(feet, side * 2.6, 14, grey);
+                    self.camera.add_shake(0.12);
+                }
+            }
+        }
+        // Air rushing by.
+        if r.holding && vel.length() > 5.0 && fx.rng.chance(dt * 45.0) {
+            let off = fx.dir() * 2.6;
+            fx.push(Particle {
+                kind: SpriteKind::Spark,
+                pos: feet + Vec3::Y + off + ahead * 3.0,
+                vel: vel * -0.9,
+                life: 0.34,
+                size: 0.014,
+                color: Vec3::new(0.45, 0.50, 0.55),
+                opacity: 0.0,
+                ..Default::default()
+            });
+        }
+
+        let (theta, y, zoom) = ride.view();
+        self.camera.zoom = damp(self.camera.zoom, zoom, 4.0, dt);
+        let radius = profile.radius_at(y);
+        self.camera.follow(
+            &CameraTarget {
+                theta,
+                y,
+                vx: 0.0,
+                vy: 0.0,
+                grounded: true,
+                radius,
+            },
+            dt,
+        );
+        let pose = HeroPose {
+            time: self.time,
+            blade: w.loadout.blade.stats().look,
+            ..r.pose
+        };
+        // Cloth streams out along the chain rather than drooping under it.
+        let wind = side * (-4.5 * vel.dot(side) - 1.5) - Vec3::Y * (0.6 * vel.y);
+        self.paint_hero(&pose, r.facing, feet, side, wind, dt);
+        self.ride = Some(ride);
+        beats
+    }
+
+    /// From the hunter's boots to the hand that holds the chain.
+    fn hand(&self, r: &Rider) -> Vec3 {
+        let (x, y) = hero::grip(&r.pose);
+        (tangent(r.feet.theta) * (r.facing * x) + Vec3::Y * y) * hero::PIXEL
+    }
+
+    /// Everything that runs whatever the hunter is doing.
+    fn tick(&mut self, w: &World, dt: f32) {
+        self.time += dt;
+        self.ambient(&w.stage, w.rising_y, dt);
+        self.particles.update(dt);
+        self.damage = damp(self.damage, 0.0, 3.0, dt);
+        self.aberration = damp(self.aberration, 0.0, 7.0, dt);
     }
 
     /// Advance everything cosmetic by one rendered frame.
     pub fn update(&mut self, w: &World, events: &[Event], alpha: f32, dt: f32) {
-        self.time += dt;
-        self.ambient(&w.stage, w.rising_y, dt);
         for e in events {
             self.react(w, e);
         }
-        self.particles.update(dt);
-        self.damage = damp(self.damage, 0.0, 3.0, dt);
-        self.aberration = damp(self.aberration, 0.0, 7.0, dt);
+        self.tick(w, dt);
 
         let p = &w.player;
         let CylPos { theta, y, .. } = player_pose(p, alpha);
@@ -237,30 +350,12 @@ impl Scene {
             }),
             recoil: w.fight.recoil,
             sway: self.sway,
+            trail: None,
         };
-
-        // The cape is simulated in world space so it trails real motion, then
-        // projected onto the sprite's own pixel grid.
         let feet = world_at(&w.stage.profile, theta, y, PLAY_OFFSET);
         let side = tangent(theta) * f;
-        let root = hero::cape_root(&pose);
-        let shoulder = feet + (side * root.0 + Vec3::Y * root.1) * hero::PIXEL;
         let wind = tangent(theta) * (-p.body.vx * 0.9 + (self.time * 0.7).sin() * 2.0) - side * 2.2;
-        self.cape.update(shoulder, wind, self.time, dt);
-        let cape: Vec<_> = self
-            .cape
-            .pts
-            .iter()
-            .map(|(q, _)| {
-                let d = (*q - feet) / hero::PIXEL;
-                (d.dot(side), d.y)
-            })
-            .collect();
-        let ((cw, ch), (ox, oy)) = (hero::CANVAS, hero::ORIGIN);
-        let mut canvas = Canvas::new(cw, ch, ox, oy);
-        canvas.clear(f < 0.0);
-        hero::draw(&mut canvas, &pose, &cape);
-        self.hero = Arc::new(canvas);
+        self.paint_hero(&pose, f, feet, side, wind, dt);
 
         // Afterimages.
         self.ghosts.retain_mut(|g| {
@@ -276,6 +371,36 @@ impl Scene {
                 life: GHOST_LIFE,
             });
         }
+    }
+
+    /// Redraw the hunter's sprite. The cape is simulated in world space so it
+    /// trails real motion, then projected onto the sprite's own pixel grid.
+    fn paint_hero(
+        &mut self,
+        pose: &HeroPose,
+        facing: f32,
+        feet: Vec3,
+        side: Vec3,
+        wind: Vec3,
+        dt: f32,
+    ) {
+        let root = hero::cape_root(pose);
+        let shoulder = feet + (side * root.0 + Vec3::Y * root.1) * hero::PIXEL;
+        self.cape.update(shoulder, wind, self.time, dt);
+        let cape: Vec<_> = self
+            .cape
+            .pts
+            .iter()
+            .map(|(q, _)| {
+                let d = (*q - feet) / hero::PIXEL;
+                (d.dot(side), d.y)
+            })
+            .collect();
+        let ((cw, ch), (ox, oy)) = (hero::CANVAS, hero::ORIGIN);
+        let mut canvas = Canvas::new(cw, ch, ox, oy);
+        canvas.clear(facing < 0.0);
+        hero::draw(&mut canvas, pose, &cape);
+        self.hero = Arc::new(canvas);
     }
 
     /// Embers, ash and weather.
@@ -720,30 +845,27 @@ impl Scene {
         self.draw_shots(w, alpha, &mut f);
 
         let p = &w.player;
-        let CylPos { theta, y, .. } = player_pose(p, alpha);
-        let centre = world_at(&stage.profile, theta, y + 0.95, PLAY_OFFSET);
+        let rider = self.ride.as_ref().map(Ride::rider);
+        let CylPos { theta, y, r_offset } = match &rider {
+            Some(r) => r.feet,
+            None => player_pose(p, alpha),
+        };
+        let centre = world_at(&stage.profile, theta, y + 0.95, r_offset);
         // Invulnerability after a hit reads as a fast blink.
         let blink = p.iframes > 0.0
+            && rider.is_none()
             && p.crypt.is_none()
             && !p.is_dashing()
             && p.since_dash > 0.1
             && (self.time * 22.0).fract() < 0.4;
         let dead = w.hull <= 0;
         let deep = p.recess();
-        // Swinging out over the drop, toward us and up.
-        let out = self.ferry * self.ferry;
-        let (theta, y) = (theta - out * 0.10, y + out * 3.0);
         if !dead {
             if !blink {
                 f.actors.push(Actor {
                     canvas: self.hero.clone(),
                     // Walks in behind the wall, but is never lost from view.
-                    pos: world_at(
-                        &stage.profile,
-                        theta,
-                        y,
-                        PLAY_OFFSET - deep * CRYPT_DEPTH + out * 13.0,
-                    ),
+                    pos: world_at(&stage.profile, theta, y, r_offset - deep * CRYPT_DEPTH),
                     pixel: hero::PIXEL,
                     flash: if p.stun > 0.0 { 0.75 } else { -deep },
                     lift: PASS_LIFT + deep * (CRYPT_DEPTH + 2.0),
@@ -772,10 +894,10 @@ impl Scene {
         if let Some(m) = &self.rival {
             self.draw_rival(stage, m, &mut f);
         }
-        if let Some(m) = &stage.mooring
-            && (m.y - self.camera.y).abs() < 14.0
-        {
-            self.draw_mooring(stage, m, w.ferried, &mut f);
+        let dock = stage.mooring.map(|m| (m.theta, m.y)).or(self.dock);
+        if let Some(d) = dock.filter(|d| (d.1 - self.camera.y).abs() < 14.0) {
+            let live = stage.mooring.is_some() && !w.ferried;
+            self.draw_mooring(stage, d, live, rider.as_ref(), &mut f);
         }
         for s in &w.strikes {
             self.draw_strike(stage, s, &mut f);
@@ -791,7 +913,7 @@ impl Scene {
                 0.055,
                 Vec4::new(0.42, 0.36, 0.26, 1.0),
             );
-        } else if let Some(i) = self.grapple_hint(w) {
+        } else if let Some(i) = self.grapple_hint(w).filter(|_| rider.is_none()) {
             let a = stage.course.anchors[i];
             let pos = world_at(&stage.profile, a.theta, a.y, PLAY_OFFSET + 0.3);
             let pulse = 0.85 + 0.15 * (self.time * 8.0).sin();
@@ -827,6 +949,7 @@ impl Scene {
             attack: None,
             recoil: 0.0,
             sway: (0.0, 0.0),
+            trail: None,
         };
         let ((cw, ch), (ox, oy)) = (hero::CANVAS, hero::ORIGIN);
         let mut canvas = Canvas::new(cw, ch, ox, oy);
@@ -848,13 +971,22 @@ impl Scene {
         f.light(pos + Vec3::Y, 3.5, Vec3::new(0.35, 0.5, 0.6));
     }
 
-    /// The post a chain ferry is tied to, and the chain going out from it.
-    fn draw_mooring(&self, stage: &Stage, m: &Mooring, gone: bool, f: &mut FrameData) {
+    /// The post a chain ferry is tied to, the chain going out from it, and the
+    /// pulley when someone is on it.
+    fn draw_mooring(
+        &self,
+        stage: &Stage,
+        dock: (f32, f32),
+        live: bool,
+        rider: Option<&Rider>,
+        f: &mut FrameData,
+    ) {
         use crate::engine::frame::LocalInstance;
         use crate::engine::mesh::{Mat, Prim};
         use glam::Mat4;
         let at = |t: f32, y: f32, off: f32| world_at(&stage.profile, t, y, off);
-        let base = frame_at(m.theta, at(m.theta, m.y, 0.6));
+        let base = frame_at(dock.0, at(dock.0, dock.1, 0.6));
+        let hauled = rider.map_or(0.0, |r| r.k);
         let mut add = |prim, p: Vec3, size: Vec3, turn: Quat, mat, rgb: [f32; 3], e: f32| {
             let m = base * Mat4::from_scale_rotation_translation(size, turn, p);
             f.part(prim, LocalInstance::new(m, mat, rgb, e));
@@ -891,7 +1023,7 @@ impl Scene {
             [1.3; 3],
             0.0,
         );
-        let spin = Quat::from_rotation_z(self.time * 0.8 + self.ferry * 30.0);
+        let spin = Quat::from_rotation_z(self.time * 0.8 + hauled * 24.0);
         add(
             Prim::Gear,
             v(0.0, 3.3, 1.35),
@@ -902,7 +1034,7 @@ impl Scene {
             0.0,
         );
         let glow = stage.palette.accent2;
-        let live = if gone { 0.12 } else { 1.0 };
+        let live = if live || rider.is_some() { 1.0 } else { 0.12 };
         add(
             Prim::Sphere,
             v(0.0, 2.7, 0.7),
@@ -912,16 +1044,36 @@ impl Scene {
             glow.to_array(),
             4.5 * live,
         );
-        // Out over our heads, and away.
+        // Out over the drop and away, pulled down wherever someone hangs.
         let iron = Vec3::new(0.16, 0.14, 0.11).extend(1.0);
-        let link = |k: i32| {
-            let t = k as f32 / 10.0;
-            at(m.theta - t * 0.10, m.y + 3.3 + t * t * 5.0, 1.9 + t * 15.0)
+        let hung = rider.filter(|r| r.holding);
+        let link = |k: f32| {
+            let c = ferry::chain(dock, k);
+            let sag = hung.map_or(0.0, |r| {
+                r.dip * (1.0 - ((k - r.k) / 0.16).abs()).max(0.0).powi(2)
+            });
+            at(c.theta, c.y - sag, c.r_offset)
         };
-        for k in 0..10 {
-            f.beam(RibbonKind::Chain, link(k), link(k + 1), 0.10, iron);
+        // A joint exactly at the pulley, so that the chain runs through it.
+        let mut joints: Vec<f32> = (0..=32).map(|i| i as f32 * CHAIN_END / 32.0).collect();
+        joints.extend(hung.map(|r| r.k));
+        joints.sort_by(f32::total_cmp);
+        for w in joints.windows(2).filter(|w| w[1] - w[0] > 1e-4) {
+            f.beam(RibbonKind::Chain, link(w[0]), link(w[1]), 0.10, iron);
         }
-        let lamp = at(m.theta, m.y + 2.7, 1.6);
+        if let Some(r) = hung {
+            let feet = at(r.feet.theta, r.feet.y, r.feet.r_offset);
+            let (wheel, hand) = (link(r.k), feet + self.hand(r));
+            let turn = Quat::from_rotation_z(-r.facing * r.k * 90.0);
+            let size = v(0.46, 0.46, 0.14);
+            let m = frame_at(r.feet.theta, wheel)
+                * Mat4::from_scale_rotation_translation(size, turn, Vec3::ZERO);
+            f.part(Prim::Gear, LocalInstance::new(m, Mat::Brass, [1.6; 3], 0.0));
+            let strap = Vec4::new(0.42, 0.36, 0.26, 1.0);
+            f.beam(RibbonKind::Chain, hand, wheel, 0.05, strap);
+            f.light(wheel, 4.0, Vec3::new(1.0, 0.7, 0.35) * 1.2);
+        }
+        let lamp = at(dock.0, dock.1 + 2.7, 1.6);
         f.light(lamp, 8.0, glow * 4.0 * live);
         f.sprites.push(Sprite::new(
             SpriteKind::Glow,

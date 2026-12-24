@@ -136,6 +136,9 @@ pub struct HeroPose {
     pub recoil: f32,
     /// Smoothed drag on cloth and hair: x trails behind, y lifts when falling.
     pub sway: P,
+    /// Riding a chain by one hand: at 1 the body streams out behind it, at 0
+    /// it hangs straight, and below that it swings ahead.
+    pub trail: Option<f32>,
 }
 
 /// Blade direction during a swing, measured from straight down.
@@ -266,7 +269,7 @@ fn lean_of(p: &HeroPose, run: f32) -> f32 {
     } else if p.sliding {
         -0.10
     } else if p.airborne {
-        0.12 + (p.vy * 0.010).clamp(-0.14, 0.16)
+        0.12 + (p.vy * 0.010).clamp(-0.14, 0.16) + 0.70 * p.trail.unwrap_or(0.0)
     } else {
         0.03 + 0.26 * run
     }
@@ -278,6 +281,21 @@ fn run_of(p: &HeroPose) -> f32 {
     } else {
         0.0
     }
+}
+
+/// Shoulder, elbow and hand of the arm that rides a chain, stretched up past
+/// the face so that it can be seen to hold on.
+fn reach(p: &HeroPose) -> [P; 3] {
+    let (lean, d) = (lean_of(p, 0.0), 13.5 - 2.6);
+    let shoulder = (lean.sin() * d + 1.5, 20.0 + lean.cos() * d);
+    let up = 2.62 - 0.42 * p.trail.unwrap_or(0.0).max(0.0);
+    let elbow = hang(shoulder, up - 0.10, 9.0);
+    [shoulder, elbow, hang(elbow, up + 0.10, 9.0)]
+}
+
+/// Where the raised hand closes on a chain, in character space.
+pub fn grip(p: &HeroPose) -> P {
+    reach(p)[2]
 }
 
 /// Where the cape hangs from, in character space.
@@ -326,7 +344,11 @@ pub fn draw(c: &mut Canvas, p: &HeroPose, cape_pts: &[P]) {
         (mk(-0.25, 0.75, false), mk(0.85, 1.75, false))
     } else if p.swinging {
         let s = (p.sway.0 * 0.05).clamp(-0.6, 0.6);
-        (mk(-0.35 + s, 0.5, false), mk(0.15 + s, 0.85, false))
+        let k = p.trail.unwrap_or(0.0);
+        (
+            mk(-0.35 + s - 1.35 * k, 0.5 - 0.15 * k, false),
+            mk(0.15 + s - 1.55 * k, 0.85 - 0.30 * k, false),
+        )
     } else if p.airborne {
         if p.vy > 1.5 {
             (mk(-0.45, 0.55, false), mk(1.05, 1.45, false))
@@ -379,16 +401,18 @@ pub fn draw(c: &mut Canvas, p: &HeroPose, cape_pts: &[P]) {
     };
     let elbow = hang(shoulder, fa, 7.0);
     let hand = hang(elbow, fa + fe, 6.6);
-    c.limb(shoulder, elbow, 2.6, 2.1, COAT_FAR);
-    c.limb(elbow, hand, 2.2, 1.7, LEATHER_FAR);
-    // The relic: a gem set in the gauntlet.
-    c.glow_limb(
-        hand,
-        hand,
-        1.3 + p.recoil * 1.6,
-        1.0,
-        if p.recoil > 0.4 { [255; 3] } else { EYE },
-    );
+    if p.trail.is_none() {
+        c.limb(shoulder, elbow, 2.6, 2.1, COAT_FAR);
+        c.limb(elbow, hand, 2.2, 1.7, LEATHER_FAR);
+        // The relic: a gem set in the gauntlet.
+        c.glow_limb(
+            hand,
+            hand,
+            1.3 + p.recoil * 1.6,
+            1.0,
+            if p.recoil > 0.4 { [255; 3] } else { EYE },
+        );
+    }
 
     panel(
         c,
@@ -489,7 +513,10 @@ pub fn draw(c: &mut Canvas, p: &HeroPose, cape_pts: &[P]) {
         None if p.slamming => (0.55, 0.4, 0.0),
         None if p.sliding => (0.35, 0.8, 0.75),
         None if p.hurt => (-1.6, 0.4, -2.2),
-        None if p.swinging => (-0.35, 0.3, -0.65),
+        None if p.swinging => {
+            let k = p.trail.unwrap_or(0.0).max(0.0);
+            (-0.35 - 0.6 * k, 0.3, -0.65 - 0.75 * k)
+        }
         None if p.airborne => {
             let a = -0.55 - (p.vy * 0.03).clamp(-0.5, 0.4);
             (a, 0.4, a - 0.55)
@@ -520,6 +547,15 @@ pub fn draw(c: &mut Canvas, p: &HeroPose, cape_pts: &[P]) {
         GOLD.0[2],
         SOLID,
     );
+    if p.trail.is_some() {
+        // In front of the face, with the gem at the wrist.
+        let [shoulder, elbow, hand] = reach(p);
+        c.limb_inked(shoulder, elbow, 2.7, 2.2, COAT, INK);
+        c.limb_inked(elbow, hand, 2.3, 1.8, LEATHER, INK);
+        c.limb(hand, hand, 2.3, 2.3, LEATHER);
+        let wrist = lerp_p(elbow, hand, 0.55);
+        c.glow_limb(wrist, wrist, 1.2, 1.0, EYE);
+    }
 
     c.finish(INK, 0.30);
 }
@@ -661,6 +697,16 @@ mod tests {
                     airborne: true,
                     swinging: true,
                     sway: (10.0, 0.0),
+                    ..d()
+                },
+            ),
+            (
+                "ride",
+                HeroPose {
+                    airborne: true,
+                    swinging: true,
+                    trail: Some(1.0),
+                    sway: (14.0, 0.0),
                     ..d()
                 },
             ),

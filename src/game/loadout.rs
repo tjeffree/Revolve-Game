@@ -297,6 +297,11 @@ impl Offer {
         }
     }
 
+    /// Does nothing on a tower that will not turn.
+    pub fn needs_turning(self) -> bool {
+        self == Offer::Relic(Relic::MillstoneKey)
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Offer::Blade(b) => match b {
@@ -404,17 +409,16 @@ impl Offer {
         }
         out
     }
-
-    /// Three distinct, useful offers.
-    pub fn roll(rng: &mut Rng, loadout: &Loadout, tech: &TechSet) -> Vec<Offer> {
-        Self::pick(&Self::deal(rng, tech), loadout)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::game::stage::tech_through;
+
+    fn roll(seed: u64, loadout: &Loadout, tech: &TechSet) -> Vec<Offer> {
+        Offer::pick(&Offer::deal(&mut Rng::new(seed), tech), loadout)
+    }
 
     #[test]
     fn rolls_three_distinct_unowned_usable_offers() {
@@ -424,7 +428,7 @@ mod tests {
                 let mut l = Loadout::default();
                 l.take(Offer::Relic(Relic::Stormglass));
                 l.take(Offer::Blade(Blade::HalberdSaw));
-                let o = Offer::roll(&mut Rng::new(seed), &l, &tech);
+                let o = roll(seed, &l, &tech);
                 assert_eq!(o.len(), 3);
                 assert!(o[0] != o[1] && o[1] != o[2] && o[0] != o[2]);
                 assert!(o.iter().all(|x| !l.owns(*x) && x.usable(&tech)));
@@ -458,7 +462,7 @@ mod tests {
         assert_eq!(l.relics.len(), 15);
         let tech = tech_through(5);
         // Only the two weapon slots still have alternatives.
-        assert!(Offer::roll(&mut Rng::new(1), &l, &tech).len() <= 2);
+        assert!(roll(1, &l, &tech).len() <= 2);
         l.take(Offer::Relic(Relic::Stormglass));
         assert_eq!(l.relics.len(), 15, "no duplicate relics");
     }

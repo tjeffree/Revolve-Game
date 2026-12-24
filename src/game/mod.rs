@@ -6,6 +6,7 @@ pub mod combat;
 pub mod enemies;
 pub mod feature_view;
 pub mod features;
+pub mod ferry;
 pub mod foes;
 pub mod ghost;
 pub mod hero;
